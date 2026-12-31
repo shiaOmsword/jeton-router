@@ -14,7 +14,6 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$OutputEncoding = [Text.Encoding]::ASCII
 $root = Split-Path -Parent $PSScriptRoot
 $ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
 $target = "$SshUser@$Router"
@@ -30,38 +29,53 @@ function Read-ScriptBase64([string]$Path) {
 
 function Invoke-RouterPayload([string]$Commands) {
     $id = [Guid]::NewGuid().ToString('N')
+    $marker = "JETON_FIX_OK_$id"
     $wrapper = @'
 set -eu
 umask 077
 d=/tmp/jeton-fix-__ID__
-mkdir "$d"
-trap 'rm -rf "$d"' EXIT HUP INT TERM
+mkdir $d
+trap 'rm -rf $d' EXIT HUP INT TERM
 __COMMANDS__
+echo __MARKER__
 '@
-    $payload = $wrapper.Replace('__ID__', $id).Replace('__COMMANDS__', $Commands)
-    # ASCII shell wrapper + base64. Strip Windows CRs on the router.
-    # Password/host verification remains with the interactive OpenSSH client.
-    $payload | & $ssh -T -p $Port $target "tr -d '\r' | sh"
-    if ($LASTEXITCODE -ne 0) { throw "Router operation failed (ssh exit $LASTEXITCODE)." }
+    $payload = $wrapper.Replace('__ID__', $id).Replace('__COMMANDS__', $Commands).Replace('__MARKER__', $marker)
+    # Pass a single remote command, not stdin: Windows OpenSSH must keep
+    # access to the console for password authentication. No embedded double
+    # quotes, because Windows PowerShell 5.1 handles them inconsistently.
+    $payload = (($payload -split '\r?\n') | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join '; '
+    if ($payload.Contains('"')) { throw 'Unexpected double quote in remote command.' }
+    if ($payload.Length -gt 30000) { throw 'Remote command too large for safe Windows invocation; use the SCP procedure in README.' }
+    Write-Host "Running $Action on $target (password may be requested again)..."
+    $result = & $ssh -T -p $Port $target $payload
+    $code = $LASTEXITCODE
+    $result | Where-Object { $_ -ne $marker } | Write-Output
+    if ($code -ne 0) { throw "Router operation failed (ssh exit $code)." }
+    if ($result -notcontains $marker) { throw 'Router did not confirm completion; check installed hash before retrying.' }
+    Write-Host "Router confirmed completion: $Action"
 }
 
 function Invoke-WatchdogAction([string]$PatchedPath) {
     $installer64 = Read-ScriptBase64 (Join-Path $PSScriptRoot 'install-watchdog.sh')
     if ($Action -eq 'Rollback') {
         $body = @'
-printf '%s' '__INSTALLER__' | base64 -d > "$d/installer.sh"
-sh "$d/installer.sh" --rollback
+printf '%s' '__INSTALLER__' | base64 -d > $d/installer.sh
+sh $d/installer.sh --rollback
+sha256sum /usr/bin/wg_endpoint_guard
+test $(sha256sum /usr/bin/wg_endpoint_guard | cut -d ' ' -f1) = '__EXPECTED__'
 '@
-        Invoke-RouterPayload ($body.Replace('__INSTALLER__', $installer64))
+        Invoke-RouterPayload ($body.Replace('__INSTALLER__', $installer64).Replace('__EXPECTED__', $originalHash))
         return
     }
     $patched64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($PatchedPath))
     $body = @'
-printf '%s' '__INSTALLER__' | base64 -d > "$d/installer.sh"
-printf '%s' '__PATCHED__' | base64 -d > "$d/wg_endpoint_guard.patched"
-sh "$d/installer.sh" "$d/wg_endpoint_guard.patched"
+printf '%s' '__INSTALLER__' | base64 -d > $d/installer.sh
+printf '%s' '__PATCHED__' | base64 -d > $d/wg_endpoint_guard.patched
+sh $d/installer.sh $d/wg_endpoint_guard.patched
+sha256sum /usr/bin/wg_endpoint_guard
+test $(sha256sum /usr/bin/wg_endpoint_guard | cut -d ' ' -f1) = '__EXPECTED__'
 '@
-    Invoke-RouterPayload ($body.Replace('__INSTALLER__', $installer64).Replace('__PATCHED__', $patched64))
+    Invoke-RouterPayload ($body.Replace('__INSTALLER__', $installer64).Replace('__PATCHED__', $patched64).Replace('__EXPECTED__', $patchedHash))
 }
 
 if ($Action -eq 'Rollback') {
@@ -73,8 +87,8 @@ if ($Action -eq 'FixDns' -or $Action -eq 'RollbackDns') {
     $dns64 = Read-ScriptBase64 (Join-Path $PSScriptRoot 'fix-smartvpn-dns.sh')
     $option = if ($Action -eq 'FixDns') { '--apply' } else { '--rollback' }
     $body = @'
-printf '%s' '__DNS_SCRIPT__' | base64 -d > "$d/fix-dns.sh"
-sh "$d/fix-dns.sh" __OPTION__
+printf '%s' '__DNS_SCRIPT__' | base64 -d > $d/fix-dns.sh
+sh $d/fix-dns.sh __OPTION__
 '@
     Invoke-RouterPayload ($body.Replace('__DNS_SCRIPT__', $dns64).Replace('__OPTION__', $option))
     return
@@ -84,8 +98,8 @@ if ($Action -eq 'Diagnose') {
     $diagnose64 = Read-ScriptBase64 (Join-Path $PSScriptRoot 'diagnose.sh')
     $arg = if ($EndpointDomain) { "'$EndpointDomain'" } else { '' }
     $body = @'
-printf '%s' '__DIAGNOSE__' | base64 -d > "$d/diagnose.sh"
-sh "$d/diagnose.sh" __DOMAIN_ARG__
+printf '%s' '__DIAGNOSE__' | base64 -d > $d/diagnose.sh
+sh $d/diagnose.sh __DOMAIN_ARG__
 '@
     Invoke-RouterPayload ($body.Replace('__DIAGNOSE__', $diagnose64).Replace('__DOMAIN_ARG__', $arg))
     return
