@@ -18,8 +18,8 @@ $OutputEncoding = [Text.Encoding]::ASCII
 $root = Split-Path -Parent $PSScriptRoot
 $ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
 $target = "$SshUser@$Router"
-$originalHash = 'b39c0b3f6c1cf459f58d45ebd58344d8629c03e07323a38dfa1fb8c2bb4e703f'
-$patchedHash = '1946786dc05e11a724212c6e95f6388d1c40a37f2aad1b6e687ee452dccf047d'
+$originalHash = '06eadcdf069f6c97547e95e062f37c212db8205ade327d9a9d9a3e56143ca879'
+$patchedHash = '562befadda20cf8f9e66cc43a4c01971dd7193ec802dec4aa795dd4f17f7af0a'
 
 function Read-ScriptBase64([string]$Path) {
     # Shell scripts must use LF even if manually copied with a Windows editor.
@@ -109,13 +109,13 @@ try {
         Write-Host 'Watchdog already matches this patch. Nothing changed.'
         return
     }
-    if ($actual -ne $originalHash) {
-        throw "Unsupported original SHA-256: $actual. Nothing installed."
-    }
     [IO.Directory]::CreateDirectory($local) | Out-Null
     $originalPath = Join-Path $local 'wg_endpoint_guard.orig'
-    $patchedPath = Join-Path $local 'wg_endpoint_guard.patched'
     [IO.File]::Copy($scriptPath, $originalPath)
+    if ($actual -ne $originalHash) {
+        throw "Unsupported original SHA-256: $actual. Original saved to $originalPath. Nothing installed."
+    }
+    $patchedPath = Join-Path $local 'wg_endpoint_guard.patched'
     & $git -C $work -c core.autocrlf=false apply --no-index --check $patchFile
     if ($LASTEXITCODE -ne 0) { throw 'Patch context check failed.' }
     & $git -C $work -c core.autocrlf=false apply --no-index $patchFile
