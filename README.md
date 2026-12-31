@@ -11,6 +11,63 @@
 | 0001 — SmartVPN DNS | Подтверждён на устройстве |
 | 0002 — watchdog WAN recovery | Экспериментальный. Прошёл тесты с имитацией netifd; на реальном роутере ещё не проверен |
 
+## Установка с Windows (PowerShell, без WSL)
+
+Для Windows 10/11: PowerShell 5.1 или 7, штатный OpenSSH Client (`ssh.exe`).
+Для подготовки/установки watchdog также нужен Git for Windows (`git.exe`).
+На роутере используется BusyBox `base64`; SFTP/SCP, GNU patch и WSL **не требуются**.
+
+1. В Jeton открыть HomeGuard → ACL и разрешить SSH только для LAN.
+2. Подключить компьютер к LAN роутера, открыть PowerShell в папке репозитория.
+3. Если репозиторий ещё не скачан:
+
+    git clone https://github.com/shiaOmsword/jeton-router.git
+    cd jeton-router
+
+Если репозиторий уже скачан — обновить его через `git pull`.
+
+### Watchdog: подготовка без установки
+
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-watchdog.ps1 -Action Prepare
+
+Скрипт скачает текущий watchdog, проверит его SHA-256, применит патч через Git и сохранит исходный и изменённый файлы в отдельной подпапке `.local`. Роутер при этом не меняется.
+
+### Watchdog: установка
+
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-watchdog.ps1 -Action Install
+
+Подготовка выполняется заново с проверками. После этого установщик сам передаёт файлы, создаёт проверенную резервную копию на роутере и перезапускает сервис watchdog. Повторный запуск с уже совпадающим патчем ничего не меняет.
+
+### Watchdog: откат
+
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-watchdog.ps1 -Action Rollback
+
+Используется оригинальный файл из /root/wg_endpoint_guard.jetfix.orig. При несовпадении ожидаемых хешей откат остановится.
+
+### DNS: установка и откат
+
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-watchdog.ps1 -Action FixDns
+
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-watchdog.ps1 -Action RollbackDns
+
+DNS-установщик проверяет три исходных значения, сохраняет оригинал в /root/vpn_route_urlwhitelist.sh.bak (не перезаписывает существующую несовпадающую копию), проверяет синтаксис и восстанавливает предыдущий файл при ошибке перезапуска. Если уже установлены нужные DNS, повторная установка ничего не меняет. Откат не перезаписывает другие изменения скрипта.
+
+### Диагностика
+
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-watchdog.ps1 -Action Diagnose
+
+При необходимости передать имя собственного VPN-сервера через `-EndpointDomain example.com`. Диагностика не меняет сетевые настройки; её вывод содержит сетевые идентификаторы.
+
+### Другие параметры и замечания
+
+- `-Router 192.168.131.1`, `-SshUser admin`, `-Port 22` — параметры входа по SSH, по умолчанию соответствуют штатному Jeton.
+- Каждый вызов SSH может запросить пароль от веб-интерфейса; проверка ключа хоста SSH остаётся включённой. При затруднениях с интерактивной авторизацией проверить обычный `ssh admin@192.168.131.1` в той же консоли.
+- Если `ssh.exe` не найден, включить дополнительный компонент Windows OpenSSH Client. Если `git.exe` не найден, установить Git for Windows и открыть новую консоль. Откат, DNS и диагностика не требуют Git.
+- `-ExecutionPolicy Bypass` в примерах действует только для отдельного запуска PowerShell. Не меняйте глобальную политику исполнения. Если политика разрешает запуск локальных скриптов, можно просто выполнить `.\scripts\install-watchdog.ps1 -Action Install` в текущем PowerShell.
+- `.local` игнорируется Git: полные исходники, изменённые полные файлы и диагностический вывод не следует публиковать.
+- Вариант Linux/WSL с отдельными shell-скриптами остаётся ниже.
+- PowerShell-обёртка пока не проверена на реальном Windows/Jeton. Проверены эквивалентная операция Git с контрольной суммой, CRLF-безопасный транспорт и shell-тесты установщиков. Начните с Prepare.
+
 ## 0001 — DNS для белых списков
 
 Симптом: без белых списков VPN работает, при их включении DNS выбранных доменов зависает, ipset vpn_urldomain не пополняется.
@@ -66,7 +123,7 @@
 
 **Риск:** WAN-рестарт кратковременно прерывает интернет у всех клиентов. При восстановлении VPN штатная прошивка может пропустить часть трафика напрямую через WAN; патч не реализует kill switch. Не применять удалённо через сам VPN. Не устанавливать на непротестированную версию.
 
-### Подготовка и установка
+### Подготовка и установка (Linux/WSL)
 
 SSH на штатной прошивке: HomeGuard → ACL → SSH → разрешить только LAN. Пароль от веб-интерфейса. В примерах стандартный адрес LAN 192.168.131.1.
 
