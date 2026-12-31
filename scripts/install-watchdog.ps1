@@ -20,62 +20,90 @@ $target = "$SshUser@$Router"
 $originalHash = '06eadcdf069f6c97547e95e062f37c212db8205ade327d9a9d9a3e56143ca879'
 $patchedHash = '562befadda20cf8f9e66cc43a4c01971dd7193ec802dec4aa795dd4f17f7af0a'
 
-function Read-ScriptBase64([string]$Path) {
-    # Shell scripts must use LF even if manually copied with a Windows editor.
-    $source = [IO.File]::ReadAllText($Path)
-    $source = $source.Replace([string][char]13, '')
-    return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($source))
+function Get-ScpLegacyOptions([string]$Scp) {
+    # Old OpenSSH uses SCP by default and rejects -O; newer versions need it.
+    $ErrorActionPreference = 'Continue'
+    $probe = (& $Scp -O 2>&1 | Out-String)
+    if ($probe -match '(?i)(unknown|illegal|invalid)\s+option[^\r\n]*O') {
+        return
+    }
+    return '-O'
 }
 
-function Invoke-RouterPayload([string]$Commands) {
+function Invoke-RouterPayload([hashtable]$Files, [string]$Commands) {
+    $scp = (Get-Command scp.exe -ErrorAction Stop).Source
     $id = [Guid]::NewGuid().ToString('N')
     $marker = "JETON_FIX_OK_$id"
-    $wrapper = @'
+    $prefix = "/tmp/jeton-fix-$id"
+    $stage = Join-Path ([IO.Path]::GetTempPath()) "jeton-fix-$id"
+    $sources = @()
+    $remoteFiles = @()
+    $checks = @()
+    try {
+        [IO.Directory]::CreateDirectory($stage) | Out-Null
+        foreach ($name in ($Files.Keys | Sort-Object)) {
+            $dest = Join-Path $stage "jeton-fix-$id-$name"
+            if ($name.EndsWith('.sh')) {
+                $source = [IO.File]::ReadAllText($Files[$name])
+                $source = $source.Replace([string][char]13, '')
+                [IO.File]::WriteAllBytes($dest, [Text.Encoding]::UTF8.GetBytes($source))
+            } else {
+                [IO.File]::Copy($Files[$name], $dest)
+            }
+            $hash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+            $remote = "$prefix-$name"
+            $remoteFiles += $remote
+            $sources += $dest
+            $checks += "test `$(sha256sum $remote | cut -d ' ' -f1) = '$hash'"
+        }
+        $scpOptions = @(Get-ScpLegacyOptions $scp) + @('-P', [string]$Port)
+        Write-Host "Uploading files to $target using legacy SCP..."
+        & $scp @scpOptions @sources ($target + ':/tmp/')
+        if ($LASTEXITCODE -ne 0) { throw "SCP upload failed (exit $LASTEXITCODE). No installation attempted." }
+
+        $wrapper = @'
 set -eu
-umask 077
-d=/tmp/jeton-fix-__ID__
-mkdir $d
-trap 'rm -rf $d' EXIT HUP INT TERM
+prefix=/tmp/jeton-fix-__ID__
+trap 'rm -f __FILES__' EXIT HUP INT TERM
+__CHECKS__
 __COMMANDS__
 echo __MARKER__
 '@
-    $payload = $wrapper.Replace('__ID__', $id).Replace('__COMMANDS__', $Commands).Replace('__MARKER__', $marker)
-    # Pass a single remote command, not stdin: Windows OpenSSH must keep
-    # access to the console for password authentication. No embedded double
-    # quotes, because Windows PowerShell 5.1 handles them inconsistently.
-    $payload = (($payload -split '\r?\n') | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join '; '
-    if ($payload.Contains('"')) { throw 'Unexpected double quote in remote command.' }
-    if ($payload.Length -gt 30000) { throw 'Remote command too large for safe Windows invocation; use the SCP procedure in README.' }
-    Write-Host "Running $Action on $target (password may be requested again)..."
-    $result = & $ssh -T -p $Port $target $payload
-    $code = $LASTEXITCODE
-    $result | Where-Object { $_ -ne $marker } | Write-Output
-    if ($code -ne 0) { throw "Router operation failed (ssh exit $code)." }
-    if ($result -notcontains $marker) { throw 'Router did not confirm completion; check installed hash before retrying.' }
-    Write-Host "Router confirmed completion: $Action"
+        $payload = $wrapper.Replace('__ID__', $id).Replace('__FILES__', ($remoteFiles -join ' ')).Replace('__CHECKS__', ($checks -join "`n")).Replace('__COMMANDS__', $Commands).Replace('__MARKER__', $marker)
+        $payload = (($payload -split '\r?\n') | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join '; '
+        if ($payload.Contains('"')) { throw 'Unexpected double quote in remote command.' }
+        Write-Host "Running $Action on $target (password may be requested again)..."
+        $result = & $ssh -T -p $Port $target $payload
+        $code = $LASTEXITCODE
+        $result | Where-Object { $_ -ne $marker } | Write-Output
+        if ($code -ne 0) { throw "Router operation failed (ssh exit $code)." }
+        if ($result -notcontains $marker) { throw 'Router did not confirm completion; check installed hash before retrying.' }
+        Write-Host "Router confirmed completion: $Action"
+    } finally {
+        if (Test-Path -LiteralPath $stage) {
+            Remove-Item -LiteralPath $stage -Recurse -Force
+        }
+    }
 }
 
 function Invoke-WatchdogAction([string]$PatchedPath) {
-    $installer64 = Read-ScriptBase64 (Join-Path $PSScriptRoot 'install-watchdog.sh')
+    $files = @{ 'installer.sh' = (Join-Path $PSScriptRoot 'install-watchdog.sh') }
     if ($Action -eq 'Rollback') {
         $body = @'
-printf '%s' '__INSTALLER__' | base64 -d > $d/installer.sh
-sh $d/installer.sh --rollback
+sh ${prefix}-installer.sh --rollback
 sha256sum /usr/bin/wg_endpoint_guard
 test $(sha256sum /usr/bin/wg_endpoint_guard | cut -d ' ' -f1) = '__EXPECTED__'
 '@
-        Invoke-RouterPayload ($body.Replace('__INSTALLER__', $installer64).Replace('__EXPECTED__', $originalHash))
+        Invoke-RouterPayload $files ($body.Replace('__EXPECTED__', $originalHash))
         return
     }
-    $patched64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($PatchedPath))
+    $files['wg_endpoint_guard.patched'] = $PatchedPath
     $body = @'
-printf '%s' '__INSTALLER__' | base64 -d > $d/installer.sh
-printf '%s' '__PATCHED__' | base64 -d > $d/wg_endpoint_guard.patched
-sh $d/installer.sh $d/wg_endpoint_guard.patched
+sh ${prefix}-installer.sh ${prefix}-wg_endpoint_guard.patched
 sha256sum /usr/bin/wg_endpoint_guard
 test $(sha256sum /usr/bin/wg_endpoint_guard | cut -d ' ' -f1) = '__EXPECTED__'
 '@
-    Invoke-RouterPayload ($body.Replace('__INSTALLER__', $installer64).Replace('__PATCHED__', $patched64).Replace('__EXPECTED__', $patchedHash))
+    Invoke-RouterPayload $files ($body.Replace('__EXPECTED__', $patchedHash))
 }
 
 if ($Action -eq 'Rollback') {
@@ -84,24 +112,22 @@ if ($Action -eq 'Rollback') {
 }
 
 if ($Action -eq 'FixDns' -or $Action -eq 'RollbackDns') {
-    $dns64 = Read-ScriptBase64 (Join-Path $PSScriptRoot 'fix-smartvpn-dns.sh')
+    $files = @{ 'fix-dns.sh' = (Join-Path $PSScriptRoot 'fix-smartvpn-dns.sh') }
     $option = if ($Action -eq 'FixDns') { '--apply' } else { '--rollback' }
     $body = @'
-printf '%s' '__DNS_SCRIPT__' | base64 -d > $d/fix-dns.sh
-sh $d/fix-dns.sh __OPTION__
+sh ${prefix}-fix-dns.sh __OPTION__
 '@
-    Invoke-RouterPayload ($body.Replace('__DNS_SCRIPT__', $dns64).Replace('__OPTION__', $option))
+    Invoke-RouterPayload $files ($body.Replace('__OPTION__', $option))
     return
 }
 
 if ($Action -eq 'Diagnose') {
-    $diagnose64 = Read-ScriptBase64 (Join-Path $PSScriptRoot 'diagnose.sh')
+    $files = @{ 'diagnose.sh' = (Join-Path $PSScriptRoot 'diagnose.sh') }
     $arg = if ($EndpointDomain) { "'$EndpointDomain'" } else { '' }
     $body = @'
-printf '%s' '__DIAGNOSE__' | base64 -d > $d/diagnose.sh
-sh $d/diagnose.sh __DOMAIN_ARG__
+sh ${prefix}-diagnose.sh __DOMAIN_ARG__
 '@
-    Invoke-RouterPayload ($body.Replace('__DIAGNOSE__', $diagnose64).Replace('__DOMAIN_ARG__', $arg))
+    Invoke-RouterPayload $files ($body.Replace('__DOMAIN_ARG__', $arg))
     return
 }
 

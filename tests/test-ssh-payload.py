@@ -4,7 +4,6 @@
 Does not execute PowerShell or SSH. Requires the verified local original.
 """
 from pathlib import Path
-import base64
 import hashlib
 import re
 import subprocess
@@ -22,30 +21,42 @@ original_hash = re.search(r"\$originalHash = '([0-9a-f]+)'", ps)[1]
 patched_hash = re.search(r"\$patchedHash = '([0-9a-f]+)'", ps)[1]
 
 
-def encode(data):
-    return base64.b64encode(data).decode("ascii")
-
-
-def command(body, ident):
-    marker = f"JETON_FIX_OK_{ident}"
-    raw = wrapper.replace("__ID__", ident).replace("__COMMANDS__", body).replace("__MARKER__", marker)
-    payload = "; ".join(line.strip() for line in raw.splitlines() if line.strip())
-    assert '"' not in payload
-    assert len(payload) <= 30000
-    return payload, marker
-
-
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def run(body, success):
+def command(body, ident, files):
+    marker = f"JETON_FIX_OK_{ident}"
+    prefix = f"/tmp/jeton-fix-{ident}"
+    paths = [Path(f"{prefix}-{name}") for name in sorted(files)]
+    checks = [
+        f"test $(sha256sum {path} | cut -d ' ' -f1) = '{hashlib.sha256(files[name]).hexdigest()}'"
+        for name, path in zip(sorted(files), paths)
+    ]
+    raw = (wrapper.replace("__ID__", ident)
+           .replace("__FILES__", " ".join(map(str, paths)))
+           .replace("__CHECKS__", "\n".join(checks))
+           .replace("__COMMANDS__", body).replace("__MARKER__", marker))
+    payload = "; ".join(line.strip() for line in raw.splitlines() if line.strip())
+    assert '"' not in payload
+    assert len(payload) < 1500
+    return payload, marker, paths
+
+
+def run(body, files, success, tamper=None):
     ident = uuid.uuid4().hex
-    payload, marker = command(body, ident)
-    result = subprocess.run(["sh", "-c", payload], capture_output=True, text=True)
-    assert (result.returncode == 0) == success, result.stdout + result.stderr
-    assert (marker in result.stdout.splitlines()) == success, result.stdout
-    assert not Path(f"/tmp/jeton-fix-{ident}").exists()
+    payload, marker, paths = command(body, ident, files)
+    try:
+        # Simulate SCP, preserving exact bytes, without touching router.
+        for name, path in zip(sorted(files), paths):
+            path.write_bytes(files[name] + (b"tampered" if name == tamper else b""))
+        result = subprocess.run(["sh", "-c", payload], capture_output=True, text=True)
+        assert (result.returncode == 0) == success, result.stdout + result.stderr
+        assert (marker in result.stdout.splitlines()) == success, result.stdout
+        assert not any(path.exists() for path in paths)
+    finally:
+        for path in paths:
+            path.unlink(missing_ok=True)
     return len(payload)
 
 
@@ -68,25 +79,39 @@ with tempfile.TemporaryDirectory() as temp:
     mock_installer = mock_installer.replace("/root/wg_endpoint_guard.jetfix.orig", str(backup))
     mock_installer = mock_installer.replace("/etc/init.d/wg_endpoint_guard", str(service))
     mock_installer = mock_installer.replace("$(id -u)", "0")
-    encoded_installer = encode(mock_installer.encode())
-    encoded_patched = encode(patched.read_bytes())
+    rollback_files = {"installer.sh": mock_installer.encode()}
+    install_files = {**rollback_files, "wg_endpoint_guard.patched": patched.read_bytes()}
+
     def install(expected):
-        return install_body.replace("__INSTALLER__", encoded_installer).replace("__PATCHED__", encoded_patched).replace("__EXPECTED__", expected).replace("/usr/bin/wg_endpoint_guard", str(target))
+        return install_body.replace("__EXPECTED__", expected).replace("/usr/bin/wg_endpoint_guard", str(target))
+
     def rollback():
-        return rollback_body.replace("__INSTALLER__", encoded_installer).replace("__EXPECTED__", original_hash).replace("/usr/bin/wg_endpoint_guard", str(target))
-    # Verify the maximum real command length too, with unmodified installer.
-    real_command, _ = command(install_body.replace("__INSTALLER__", encode(installer.encode())).replace("__PATCHED__", encoded_patched).replace("__EXPECTED__", patched_hash), uuid.uuid4().hex)
+        return rollback_body.replace("__EXPECTED__", original_hash).replace("/usr/bin/wg_endpoint_guard", str(target))
+
+    real_command, _, _ = command(install_body.replace("__EXPECTED__", patched_hash),
+                                 uuid.uuid4().hex, {**install_files, "installer.sh": installer.encode()})
     print(f"PASS: actual install command is {len(real_command)} chars, without double quotes")
-    run(install(patched_hash), True)
+    run(install(patched_hash), install_files, False, tamper="installer.sh")
+    assert digest(target) == original_hash and not backup.exists()
+    print("PASS: corrupted upload rejected before installer execution")
+    run(install(patched_hash), install_files, True)
     assert digest(target) == patched_hash and digest(backup) == original_hash
-    print("PASS: direct-command install, exact hash, completion marker, cleanup")
-    run(rollback(), True)
+    print("PASS: SCP-staged install, exact hash, completion marker, cleanup")
+    run(rollback(), rollback_files, True)
     assert digest(target) == original_hash
-    print("PASS: direct-command rollback and exact hash")
-    run(install("0" * 64), False)
+    print("PASS: SCP-staged rollback and exact hash")
+    run(install("0" * 64), install_files, False)
     assert digest(target) == patched_hash
     print("PASS: wrong final hash does not report completion")
-    run(rollback(), True)
-    run(rollback(), False)
+    run(rollback(), rollback_files, True)
+    run(rollback(), rollback_files, False)
     assert digest(target) == original_hash
     print("PASS: installer failure does not report completion")
+
+    run(dns_body.replace("__OPTION__", "--apply"),
+        {"fix-dns.sh": b'#!/bin/sh\ntest "$1" = --apply\n'}, True)
+    run(dns_body.replace("__OPTION__", "--rollback"),
+        {"fix-dns.sh": b'#!/bin/sh\ntest "$1" = --rollback\n'}, True)
+    run(diagnose_body.replace("__DOMAIN_ARG__", "'example.com'"),
+        {"diagnose.sh": b'#!/bin/sh\ntest "$1" = example.com\n'}, True)
+    print("PASS: DNS and diagnostic SCP command templates")
