@@ -1,0 +1,103 @@
+--- a/usr/bin/wg_endpoint_guard
++++ b/usr/bin/wg_endpoint_guard
+@@ -9,6 +9,11 @@
+ RESTART_SUPPRESS="${WG_ENDPOINT_GUARD_RESTART_SUPPRESS:-1800}"
+ LOCK_DIR="/tmp/wg_endpoint_guard"
+ TAG="wg_endpoint_guard"
++
++# Jeton AX3000 Air: one bounded WAN recovery after a failed soft restart.
++# Scope it to the explicitly selected VPN and WAN; "off" disables escalation.
++RECOVERY_VPN="${WG_ENDPOINT_GUARD_RECOVERY_VPN:-wg0}"
++RECOVERY_WAN="${WG_ENDPOINT_GUARD_RECOVERY_WAN:-wan_1}"
+ 
+ . /lib/functions.sh
+ 
+@@ -135,6 +140,68 @@
+     [ "$WAN_CANDIDATE_FOUND" -eq 0 ] && WAN_IPV4_READY=1
+ }
+ 
++vpn_still_enabled() {
++    local iface="$1" proto disabled
++
++    proto="$(uci -q get "network.$iface.proto" 2>/dev/null)"
++    disabled="$(uci -q get "network.$iface.disabled" 2>/dev/null)"
++    case "$proto" in wireguard|amneziawg) ;; *) return 1 ;; esac
++    case "$disabled" in 1|true|yes|on) return 1 ;; esac
++    return 0
++}
++
++wan_recovery_allowed() {
++    local iface="$1" proto disabled
++
++    [ "$iface" = "$RECOVERY_VPN" ] || return 1
++    [ "$RECOVERY_WAN" != "$iface" ] || return 1
++    # Limit the scope to one named uplink, never LAN or all WAN interfaces.
++    case "$RECOVERY_WAN" in wan|wan_*|wan[0-9]*|wwan*) ;; *) return 1 ;; esac
++    [ "$(uci -q get "network.$RECOVERY_WAN" 2>/dev/null)" = "interface" ] || return 1
++    proto="$(uci -q get "network.$RECOVERY_WAN.proto" 2>/dev/null)"
++    disabled="$(uci -q get "network.$RECOVERY_WAN.disabled" 2>/dev/null)"
++    case "$proto" in dhcp|pppoe|static) ;; *) return 1 ;; esac
++    case "$disabled" in 1|true|yes|on) return 1 ;; esac
++    vpn_still_enabled "$iface"
++}
++
++wan_ready_now() {
++    local status up address
++
++    status="$(ifstatus "$RECOVERY_WAN" 2>/dev/null)" || return 1
++    up="$(printf '%s\n' "$status" | jsonfilter -e '@.up' 2>/dev/null)"
++    address="$(printf '%s\n' "$status" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)"
++    [ "$up" = "true" ] && [ -n "$address" ]
++}
++
++recover_wan_once() {
++    local i=0 down_rc=0 up_rc=0 up
++
++    logger -t "$TAG" "escalating recovery: restarting uplink $RECOVERY_WAN"
++    /sbin/ifdown "$RECOVERY_WAN" >/dev/null 2>&1 || down_rc=$?
++    # netifd operations are asynchronous. Wait briefly for the down state.
++    while [ "$i" -lt 5 ]; do
++        up="$(ifstatus "$RECOVERY_WAN" 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)"
++        [ "$up" = "false" ] && break
++        sleep 1
++        i=$((i + 1))
++    done
++    # Always request restoration, even if the down state was not confirmed.
++    /sbin/ifup "$RECOVERY_WAN" >/dev/null 2>&1 || up_rc=$?
++    logger -t "$TAG" "uplink $RECOVERY_WAN restart requested (ifdown=$down_rc, ifup=$up_rc)"
++    i=0
++    while [ "$i" -lt 30 ]; do
++        if wan_ready_now; then
++            logger -t "$TAG" "uplink $RECOVERY_WAN has IPv4 again"
++            return 0
++        fi
++        sleep 1
++        i=$((i + 1))
++    done
++    logger -t "$TAG" "uplink $RECOVERY_WAN not ready after 30s; leaving further recovery to normal guard checks"
++    return 1
++}
++
+ restart_iface_once() {
+     local iface="$1"
+     local reason="$2"
+@@ -208,6 +275,19 @@
+     ifdown_rc=0
+     ifup_rc=0
+     /sbin/ifdown "$iface" >/dev/null 2>&1 || ifdown_rc=$?
++    # Attempt 1 is the original soft restart. Escalate only on attempt 2
++    # (once per existing retry window), and retain the original rate limits.
++    if [ "$attempts" -eq 2 ] && [ "$ifdown_rc" -eq 0 ] && wan_recovery_allowed "$iface"; then
++        if ! recover_wan_once; then
++            logger -t "$TAG" "WAN not ready; deferring $iface ifup"
++            return 0
++        fi
++    fi
++    # The user may have disabled/deleted the VPN during recovery.
++    if ! vpn_still_enabled "$iface"; then
++        logger -t "$TAG" "$iface disabled or deleted during recovery; skipping ifup"
++        return 0
++    fi
+     /sbin/ifup "$iface" >/dev/null 2>&1 || ifup_rc=$?
+     status="$(ifstatus "$iface" 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)"
+     logger -t "$TAG" "${iface} restart result (ifdown=${ifdown_rc}, ifup=${ifup_rc}, up=${status:-unknown}, attempt=${attempts}/${MAX_RESTART_ATTEMPTS}); waiting for new handshake"

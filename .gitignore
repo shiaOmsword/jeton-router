@@ -1,0 +1,11 @@
+# Firmware originals and modified full files must remain local.
+.local/
+*.orig
+*.bak
+*.log
+*.pcap
+*.pcapng
+*.conf
+*.tar.gz
+*.zip
+*.patched

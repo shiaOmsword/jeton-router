@@ -1,0 +1,15 @@
+--- a/usr/bin/vpn_route_urlwhitelist.sh
++++ b/usr/bin/vpn_route_urlwhitelist.sh
+@@ -18,9 +18,9 @@
+ WAN_DNS_FALLBACK_2="114.114.114.114"
+ # DNS servers used for whitelist domains, in priority order. Keep the
+ # public resolvers as fallbacks when the VPN-provided resolver is unavailable.
+-OVERSEAS_DNS_1="100.64.0.1"
+-OVERSEAS_DNS_2="1.1.1.1"
+-OVERSEAS_DNS_3="8.8.8.8"
++OVERSEAS_DNS_1="1.1.1.1"
++OVERSEAS_DNS_2="8.8.8.8"
++OVERSEAS_DNS_3=""
+ DNSMASQ_MANAGED_BEGIN="# BEGIN vpn_route_urlwhitelist"
+ DNSMASQ_MANAGED_END="# END vpn_route_urlwhitelist"
+ 
