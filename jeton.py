@@ -101,11 +101,9 @@ def port_number(value):
     return port
 
 
-def router_call(args, action, domain="", category="other"):
+def remote_script(args, payload, remote, marker):
     # Send the script over stdin, not as a long Windows command line or SCP.
     # OpenSSH uses the controlling terminal for its password prompt.
-    payload = (ROOT / "scripts" / "domain-manager.sh").read_bytes().replace(b"\r\n", b"\n")
-    remote = "sh -s -- " + " ".join(shlex.quote(v) for v in (action, domain or "-", category))
     password = jeton_auth.saved_password(args)
     if password is None:
         result = subprocess.run(
@@ -116,12 +114,43 @@ def router_call(args, action, domain="", category="other"):
     else:
         result = jeton_auth.password_ssh(args, password, remote, payload)
     lines = result.stdout.decode("utf-8", errors="strict").splitlines()
-    if result.returncode or not lines or lines[-1] != MARKER:
+    if result.returncode or not lines or lines[-1] != marker:
         # Never mistake a disconnected SSH session for a successful mutation/export.
         if lines:
             print("\n".join(lines), file=sys.stderr)
         raise RuntimeError("Router did not confirm completion (SSH exit {}). Check state before retrying.".format(result.returncode))
-    return parse_response(lines[:-1])
+    return lines[:-1]
+
+
+def router_call(args, action, domain="", category="other"):
+    payload = (ROOT / "scripts" / "domain-manager.sh").read_bytes().replace(b"\r\n", b"\n")
+    remote = "sh -s -- " + " ".join(shlex.quote(v) for v in (action, domain or "-", category))
+    return parse_response(remote_script(args, payload, remote, MARKER))
+
+
+def voice_cidrs(path):
+    rules = set()
+    for line in Path(path).read_text(encoding="utf-8-sig").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        net = ipaddress.IPv4Network(line)
+        if net.prefixlen < 12 or not net.is_global or not net.broadcast_address.is_global:
+            raise ValueError("Unexpected broad or non-public voice subnet: " + line)
+        rules.add(str(net))
+    if not 1 <= len(rules) <= 1024:
+        raise ValueError("Expected 1..1024 public voice subnet entries.")
+    return sorted(rules)
+
+
+def service_action(args):
+    payload = (ROOT / "scripts" / "service-discord.sh").read_bytes().replace(b"\r\n", b"\n")
+    if args.action in ("enable", "update"):
+        rules = voice_cidrs(args.file)
+        payload = ("VOICE_CIDRS=" + shlex.quote(" ".join(rules)) + "\n").encode("ascii") + payload
+    remote = "sh -s -- " + shlex.quote(args.action)
+    for line in remote_script(args, payload, remote, "JETON_SERVICE_OK"):
+        print(line)
 
 
 def parse_response(lines):
@@ -272,6 +301,14 @@ def parser():
     ):
         cmd = ip_actions.add_parser(action, help=description)
         cmd.add_argument("address")
+    services = commands.add_parser("service", help="Manage experimental service-specific routing")
+    service_actions = services.add_subparsers(dest="action", required=True)
+    for action in ("enable", "disable", "status", "update"):
+        cmd = service_actions.add_parser(action)
+        cmd.add_argument("service", choices=("discord",))
+        if action in ("enable", "update"):
+            cmd.add_argument("--file", default=str(ROOT / "services" / "discord-ipv4.txt"),
+                             help="IPv4 CIDR list (default: bundled snapshot)")
     return top
 
 
@@ -281,6 +318,9 @@ def main():
     try:
         if args.command == "auth":
             jeton_auth.auth_action(args)
+            return 0
+        if args.command == "service":
+            service_action(args)
             return 0
         if args.command == "ip":
             ip_action(args)
