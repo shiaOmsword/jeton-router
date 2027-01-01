@@ -16,7 +16,7 @@ jeton = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(jeton)
 
 MOCK = r'''#!__PYTHON__
-import json, os, sys
+import json, os, sys, ipaddress
 from pathlib import Path
 root = Path(os.environ["MOCK_ROOT"])
 name = Path(sys.argv[0]).name
@@ -37,7 +37,23 @@ def export(data):
         for entry in entries:
             print(" list %s '%s'" % (cat, entry))
     print("config ip_whitelist")
-    print(" list whitelist_ip '%s'" % data["static"])
+    for entry in data["static"]:
+        print(" list whitelist_ip '%s'" % entry)
+def normalize_static(values):
+    nets = []
+    for value in values:
+        if not value or value.startswith(("#","//")): continue
+        if "-" in value:
+            lo,hi = map(ipaddress.IPv4Address, value.split("-"))
+            nets.extend(str(n) for n in ipaddress.summarize_address_range(lo,hi))
+        else:
+            nets.append(str(ipaddress.IPv4Network(value, strict=False)))
+    return sorted(set(nets))
+runtime = root/"ipset.json"
+def get_set():
+    return json.loads(runtime.read_text()) if runtime.exists() else []
+def save_set(entries):
+    runtime.write_text(json.dumps(sorted(set(entries))))
 if name == "uci":
     if args[0] == "-q": args.pop(0)
     action = args.pop(0)
@@ -48,16 +64,22 @@ if name == "uci":
     elif action == "get":
         key = args[0].rsplit(".", 1)[-1]
         if key == "enable": print(data["enable"])
+        elif key == "ip_enable": print(data["ip_enable"])
+        elif key == "whitelist_ip" and data["static"]: print(" ".join(data["static"]))
         elif key in data["domains"]: print(" ".join(data["domains"][key]))
         else: sys.exit(1)
     elif action in ("add_list", "del_list"):
         key, value = args[0].split("=", 1)
         cat = key.rsplit(".", 1)[-1]
-        entries = data["domains"].setdefault(cat, [])
-        if action == "add_list": entries.append(value)
+        if cat == "whitelist_ip":
+            if action == "add_list": data["static"].append(value)
+            else: data["static"] = [e for e in data["static"] if e != value]
         else:
-            data["domains"][cat] = [e for e in entries if e != value]
-            if not data["domains"][cat]: del data["domains"][cat]
+            entries = data["domains"].setdefault(cat, [])
+            if action == "add_list": entries.append(value)
+            else:
+                data["domains"][cat] = [e for e in entries if e != value]
+                if not data["domains"][cat]: del data["domains"][cat]
         save(data)
     elif action == "commit":
         if (root/"fail-commit").exists(): sys.exit(1)
@@ -73,14 +95,27 @@ elif name == "vendor":
     if (root/"fail-always").exists(): sys.exit(1)
     vals = [d for entries in get()["domains"].values() for d in entries if d and not d.startswith(("#","//"))]
     text = "# BEGIN vpn_route_urlwhitelist\n" + "".join("ipset=/%s/vpn_urldomain\n" % d for d in vals) + "# END vpn_route_urlwhitelist\n"
-    (root/"dnsmasq.conf").write_text(text)
+    (root/"dnsmasq.conf").write_text(text if get()["enable"]=="1" else "")
+    save_set(normalize_static(get()["static"]) if get()["ip_enable"]=="1" else [])
 elif name == "nslookup":
+    if args[0]=="new.example": save_set(get_set()+["192.0.2.1/32"])
     print("Server: 127.0.0.1\nAddress: 127.0.0.1:53\n\nName: " + args[0] + "\nAddress: 192.0.2.1\nAddress: 2001:db8::1")
 elif name == "ip":
     print("196: from all fwmark 0x3000/0x1000 lookup 101")
-elif name in ("ipset","pidof","iptables"):
-    if name == "ipset" and args[0]=="test":
-        sys.exit(0 if "new.example" in sum(get()["domains"].values(), []) else 1)
+elif name == "ipset":
+    action = args[0]
+    if action == "test":
+        a=ipaddress.IPv4Address(args[2])
+        sys.exit(0 if any(a in ipaddress.IPv4Network(n) for n in get_set()) else 1)
+    elif action == "save":
+        print("create vpn_urldomain hash:net family inet")
+        for rule in get_set():
+            print("add vpn_urldomain " + (rule[:-3] if rule.endswith("/32") else rule))
+    elif action == "add":
+        if (root/"fail-ip-add").exists(): sys.exit(1)
+        if not (root/"ignore-ip-add").exists(): save_set(get_set()+normalize_static([args[2]]))
+    elif action != "list": sys.exit(2)
+elif name in ("pidof","iptables"): pass
 else: sys.exit(2)
 '''
 
@@ -122,6 +157,16 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             jeton.parse_response(["entry\tother\ta.com"])
 
+    def test_ip_input_and_coverage(self):
+        self.assertEqual(jeton.normalize_ip("192.0.2.1"), "192.0.2.1/32")
+        self.assertEqual(jeton.normalize_ip("198.51.100.0/24"), "198.51.100.0/24")
+        self.assertEqual(jeton.normalize_ip("192.0.2.1-192.0.2.5"), "192.0.2.1-192.0.2.5")
+        for value in ("192.0.2.1/24", "2001:db8::1", "192.0.2.256", "a;reboot", "192.0.2.5-192.0.2.1"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                jeton.normalize_ip(value)
+        self.assertEqual(jeton.ip_coverage({"198.51.100.0/24", "203.0.113.8-203.0.113.11"}, "198.51.100.42/32"), ["198.51.100.0/24"])
+        self.assertEqual(jeton.ip_coverage({"203.0.113.8-203.0.113.11"}, "203.0.113.9/32"), ["203.0.113.8-203.0.113.11"])
+
     def test_transport(self):
         args = jeton.parser().parse_args(["domain", "add", "new.example"])
         success = subprocess.CompletedProcess([], 0, b"enabled\t1\nJETON_DOMAIN_OK\n")
@@ -142,7 +187,7 @@ class RouterTests(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.config = self.root / "config"
-        self.original = {"enable": "1", "ip_enable": "1", "domains": {"game": [""], "other": ["old.example", "same.example", ".test", ".net"], "social": ["SAME.example", "social.example"], "tools": ["only.example"]}, "static": "192.0.2.0/24"}
+        self.original = {"enable": "1", "ip_enable": "1", "domains": {"game": [""], "other": ["old.example", "same.example", ".test", ".net"], "social": ["SAME.example", "social.example"], "tools": ["only.example"]}, "static": ["198.51.100.0/24", "203.0.113.8-203.0.113.11", "203.0.113.5"]}
         self.config.write_text(json.dumps(self.original))
         code = MOCK.replace("__PYTHON__", sys.executable)
         for name in ("uci", "vendor", "nslookup", "ip", "ipset", "pidof", "iptables"):
@@ -266,6 +311,80 @@ class RouterTests(unittest.TestCase):
         self.assertIn("backup retained", run.stderr)
         self.assertEqual(self.current(), self.original)
         self.assertEqual(len(list(self.root.glob("backup.*/original"))), 1)
+
+    def test_ip_list_check_cover_and_exact(self):
+        state = self.call("ip-list")
+        self.assertEqual(state["ip_entries"], {"198.51.100.0/24", "203.0.113.8-203.0.113.11", "203.0.113.5/32"})
+        state = self.call("ip-check", "198.51.100.42/32")
+        self.assertEqual(state["runtime"], ("membership", "yes"))
+        self.assertEqual(jeton.ip_coverage(state["ip_entries"], "198.51.100.42/32"), ["198.51.100.0/24"])
+        self.assertEqual(self.call("ip-check", "198.51.100.0/24")["runtime"], ("exact-element", "yes"))
+        self.assertEqual(self.call("ip-check", "192.0.2.42/32")["runtime"], ("membership", "no"))
+        self.assertEqual(self.current(), self.original)
+        self.assertEqual(self.applications(), 0)
+
+    def test_ip_add_incremental_keeps_dynamic_and_other_lists(self):
+        runtime = self.root/"ipset.json"
+        previous = json.loads(runtime.read_text()) + ["192.0.2.99/32"]
+        runtime.write_text(json.dumps(previous))
+        state = self.call("ip-add", "192.0.2.42/32")
+        self.assertEqual(state["result"], "added")
+        self.assertEqual(state["runtime"], ("membership", "yes"))
+        self.assertEqual(self.current()["domains"], self.original["domains"])
+        self.assertEqual(self.current()["static"], self.original["static"] + ["192.0.2.42/32"])
+        self.assertEqual(set(json.loads(runtime.read_text())), set(previous) | {"192.0.2.42/32"})
+        self.assertEqual(self.applications(), 0)
+        self.assertEqual(self.call("ip-add", "192.0.2.42/32")["result"], "already-listed")
+        self.assertEqual(self.applications(), 0)
+
+    def test_ip_remove_exact_and_preserve_range_coverage(self):
+        self.call("ip-add", "198.51.100.42/32")
+        state = self.call("ip-remove", "198.51.100.42/32")
+        self.assertEqual(state["result"], "removed")
+        self.assertEqual(state["runtime"], ("membership", "yes"))  # broader static rule remains
+        self.assertEqual(self.current(), self.original)
+        self.assertEqual(self.applications(), 1)
+        self.call("ip-remove", "203.0.113.5/32")
+        self.assertNotIn("203.0.113.5", self.current()["static"])
+        self.call("ip-remove", "203.0.113.8-203.0.113.11")
+        self.assertNotIn("203.0.113.8-203.0.113.11", self.current()["static"])
+        self.call("ip-remove", "198.51.100.0/24")
+        self.assertEqual(self.current()["static"], [""])
+        self.assertEqual(self.current()["domains"], self.original["domains"])
+        self.assertEqual(self.applications(), 4)
+
+    def test_ip_add_rejects_disabled_or_bad_input(self):
+        data = self.current()
+        data["ip_enable"] = "0"
+        self.config.write_text(json.dumps(data))
+        self.call("ip-add", "192.0.2.42/32", success=False)
+        self.call("ip-add", "0.0.0.0/0", success=False)
+        self.call("ip-add", "192.0.2.42/24", success=False)
+        self.call("ip-add", "192.0.2.42;reboot", success=False)
+        self.assertEqual(self.current(), data)
+        self.assertEqual(self.applications(), 0)
+
+    def test_ip_add_failure_restores_config(self):
+        (self.root/"fail-ip-add").touch()
+        self.call("ip-add", "192.0.2.42/32", success=False)
+        self.assertEqual(self.current(), self.original)
+        self.assertEqual(self.applications(), 1)
+        self.assertFalse(list(self.root.glob("backup.*")))
+
+    def test_ip_add_detects_silent_kernel_failure(self):
+        (self.root/"ignore-ip-add").touch()
+        self.call("ip-add", "192.0.2.42/32", success=False)
+        self.assertEqual(self.current(), self.original)
+        self.assertEqual(self.applications(), 1)
+
+    def test_ip_mode_works_if_domain_whitelist_disabled(self):
+        data = self.current()
+        data["enable"] = "0"
+        self.config.write_text(json.dumps(data))
+        (self.root/"dnsmasq.conf").write_text("")
+        self.assertEqual(self.call("ip-add", "192.0.2.42/32")["result"], "added")
+        self.assertEqual(self.call("ip-remove", "192.0.2.42/32")["result"], "removed")
+        self.assertEqual(self.current(), data)
 
     def test_mismatched_runtime_refuses_write(self):
         (self.root/"dnsmasq.conf").write_text("")

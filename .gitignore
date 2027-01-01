@@ -13,3 +13,4 @@
 __pycache__/
 vpn-domains.txt
 whitelist-debug.txt
+vpn-ips.txt

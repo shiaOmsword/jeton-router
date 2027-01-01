@@ -56,6 +56,38 @@ def normalize_domain(value, allow_selector=False):
         raise ValueError("Invalid domain or selector: " + value) from exc
 
 
+def normalize_ip(value, *, strict=True, allow_range=True):
+    """Canonical IPv4 rule; a single host becomes /32."""
+    value = value.strip()
+    if "-" in value:
+        if not allow_range:
+            raise ValueError("Add one IPv4 address or CIDR, not a range.")
+        parts = value.split("-")
+        if len(parts) != 2:
+            raise ValueError("Invalid IPv4 range.")
+        start, end = map(ipaddress.IPv4Address, parts)
+        if start > end:
+            raise ValueError("IPv4 range start exceeds end.")
+        return "{}-{}".format(start, end)
+    net = ipaddress.IPv4Network(value, strict=strict)
+    return str(net)
+
+
+def ip_bounds(rule):
+    if "-" in rule:
+        start, end = rule.split("-")
+        return int(ipaddress.IPv4Address(start)), int(ipaddress.IPv4Address(end))
+    net = ipaddress.IPv4Network(rule)
+    return int(net.network_address), int(net.broadcast_address)
+
+
+def ip_coverage(entries, query):
+    """Return containing static rules; exact matches are reported separately."""
+    lo, hi = ip_bounds(query)
+    return sorted(rule for rule in entries if rule != query
+                  and ip_bounds(rule)[0] <= lo and hi <= ip_bounds(rule)[1])
+
+
 def connection_value(value):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value):
         raise argparse.ArgumentTypeError("Invalid SSH user or router host.")
@@ -93,13 +125,18 @@ def router_call(args, action, domain="", category="other"):
 
 
 def parse_response(lines):
-    state = {"entries": {}, "ips": [], "enabled": None, "result": None, "dns": None}
+    state = {"entries": {}, "ip_entries": set(), "ips": [], "enabled": None,
+             "result": None, "dns": None, "runtime": None}
     for line in lines:
         fields = line.split("\t")
         kind = fields[0]
         if kind == "entry" and len(fields) == 3 and fields[1] in CATEGORIES:
             domain = normalize_domain(fields[2], allow_selector=True)
             state["entries"].setdefault(domain, set()).add(fields[1])
+        elif kind == "static" and len(fields) == 2:
+            state["ip_entries"].add(normalize_ip(fields[1]))
+        elif kind == "runtime" and len(fields) == 3 and fields[1] in ("membership", "exact-element") and fields[2] in ("yes", "no", "unknown"):
+            state["runtime"] = (fields[1], fields[2])
         elif kind == "enabled" and len(fields) == 2 and fields[1] in ("0", "1"):
             state["enabled"] = fields[1] == "1"
         elif kind == "result" and len(fields) == 2 and fields[1] in ("added", "removed", "already-listed", "not-listed"):
@@ -154,6 +191,47 @@ def show_check(state, domain):
     print("IP-set membership is not proof of the actual traffic path.")
 
 
+def show_ip_check(state, rule):
+    print("IPv4 rule: " + rule)
+    print("IP whitelist: " + ("enabled" if state["enabled"] else "disabled"))
+    print("Exact static entry: " + ("listed" if rule in state["ip_entries"] else "not listed"))
+    covering = ip_coverage(state["ip_entries"], rule)
+    if covering:
+        print("Containing static rules: " + ", ".join(covering))
+    if state["runtime"] is not None:
+        kind, value = state["runtime"]
+        print("Runtime vpn_urldomain " + kind + ": " + value)
+    print("Actual traffic path is not proven by ipset membership.")
+
+
+def ip_action(args):
+    action = args.action
+    if action in ("list", "search", "export"):
+        state = router_call(args, "ip-list")
+        entries = sorted(state["ip_entries"], key=lambda rule: (ip_bounds(rule), rule))
+        if action == "export":
+            path = write_export(args.path, entries)
+            print("Exported {} unique IPv4 rules: {}".format(len(entries), path))
+        else:
+            if action == "search":
+                entries = [rule for rule in entries if args.query in rule]
+            for rule in entries:
+                print(rule)
+        return
+    rule = normalize_ip(args.address, allow_range=action != "add")
+    if action == "add" and rule.endswith("/0"):
+        raise ValueError("Refusing /0: add a specific IPv4 address or CIDR /1 through /32.")
+    state = router_call(args, "ip-" + action, rule)
+    if action != "check":
+        expected = ("added", "already-listed") if action == "add" else ("removed", "not-listed")
+        if state["result"] not in expected:
+            raise RuntimeError("Missing or unexpected IP mutation result.")
+        print("{}: {}".format(rule, state["result"]))
+    show_ip_check(state, rule)
+    if state["result"] in ("added", "removed"):
+        print("Reconnect the affected application; existing connections may retain the old path.")
+
+
 def parser():
     top = argparse.ArgumentParser(description=__doc__)
     top.add_argument("--router", type=connection_value, default=os.getenv("JETON_ROUTER", "192.168.131.1"))
@@ -180,6 +258,20 @@ def parser():
     add.add_argument("--category", choices=CATEGORIES, default="other")
     remove = actions.add_parser("remove", help="Remove exact domain from all categories")
     remove.add_argument("domain")
+    ips = commands.add_parser("ip", help="Manage the static IPv4 whitelist")
+    ip_actions = ips.add_subparsers(dest="action", required=True)
+    ip_actions.add_parser("list", help="Print all unique static IPv4 rules")
+    ip_search = ip_actions.add_parser("search", help="Find rules by substring")
+    ip_search.add_argument("query")
+    ip_export = ip_actions.add_parser("export", help="Write UTF-8 TXT, one rule per line")
+    ip_export.add_argument("path", nargs="?", default=str(ROOT / ".local" / "vpn-ips.txt"))
+    for action, description in (
+        ("check", "Check static rule coverage and runtime ipset"),
+        ("add", "Add one IPv4 address or CIDR"),
+        ("remove", "Remove an exact IPv4/CIDR/range rule"),
+    ):
+        cmd = ip_actions.add_parser(action, help=description)
+        cmd.add_argument("address")
     return top
 
 
@@ -189,6 +281,9 @@ def main():
     try:
         if args.command == "auth":
             jeton_auth.auth_action(args)
+            return 0
+        if args.command == "ip":
+            ip_action(args)
             return 0
         if action in ("list", "search", "export"):
             state = router_call(args, "list")
