@@ -14,6 +14,8 @@ sys.path.insert(0, str(ROOT))
 import jeton
 
 VENDOR = "-m set ! --match-set vpn_urldomain dst -j MARK --set-xmark 0x3000/0x3000"
+DOMAIN = ("-m DOMAIN --name all --match-mode 0 --match-dir 3 --match-type 2 "
+          "--filter-index 0xffffffff --filter-mode 0 --match-index 0x00000000")
 MOCK = r'''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -66,7 +68,7 @@ if op == "-N":
     c[n] = []
 elif n not in c: done(1)
 elif op == "-S":
-    print("-N",n)
+    print("-P PREROUTING ACCEPT" if n == "PREROUTING" else "-N " + n)
     for rule in c[n]: print("-A",n,rule)
 elif op == "-C":
     done(0 if r in c[n] else 1)
@@ -93,7 +95,7 @@ class ServiceTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.state = self.root / "state.json"
-        self.initial = {"chains": {"VPN_DIVERT": [VENDOR], "PREROUTING": ["-j VPN_DIVERT", "-j ACCEPT"]},
+        self.initial = {"chains": {"VPN_DIVERT": [VENDOR], "PREROUTING": ["-j VPN_DIVERT", DOMAIN + "\n -j ACCEPT"]},
                         "sets": {"vpn_urldomain": ["1.1.1.1"]}}
         self.state.write_text(json.dumps(self.initial))
         for name in ("iptables", "ipset", "ip", "iptables-legacy-save"):
@@ -139,6 +141,30 @@ class ServiceTests(unittest.TestCase):
         self.run_service("disable")
         self.assertEqual(self.current(), self.initial)
         self.run_service("disable")
+
+    def test_single_line_domain_rule(self):
+        s = self.current()
+        s["chains"]["PREROUTING"] = ["-j VPN_DIVERT", DOMAIN + " -j ACCEPT"]
+        self.state.write_text(json.dumps(s))
+        self.run_service("enable")
+        self.run_service("disable")
+        self.assertEqual(self.current(), s)
+
+    def test_refuse_unexpected_prerouting_continuations(self):
+        invalid = (
+            [DOMAIN + "\n -j ACCEPT", "-j VPN_DIVERT"],
+            ["-j VPN_DIVERT", DOMAIN + "\n -j MARK --set-xmark 0x3000/0x3000"],
+            ["-j VPN_DIVERT", DOMAIN + "\n -j ACCEPT", "-j OTHER"],
+            ["-j VPN_DIVERT", "-j OTHER\n -j ACCEPT"],
+            ["-j VPN_DIVERT", DOMAIN + "\n -j ACCEPT\n -j ACCEPT"],
+        )
+        for rules in invalid:
+            with self.subTest(rules=rules):
+                s = self.current()
+                s["chains"]["PREROUTING"] = rules
+                self.state.write_text(json.dumps(s))
+                self.run_service("enable", ok=False)
+                self.assertEqual(self.current(), s)
 
     def test_failed_install_rolls_back(self):
         self.change(fail_hook=True)

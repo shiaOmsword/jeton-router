@@ -23,33 +23,59 @@ chain_ok() {
     [ "$(ipt -S "$CHAIN" | grep -c "^-A $CHAIN " || true)" = 2 ] &&
         voice_rule -C && cf_rule -C
 }
+preflight_error() { printf 'SmartVPN preflight: %s\n' "$*" >&2; return 1; }
+prerouting_ok() {
+    # Jeton's custom DOMAIN extension prints its target on a separate line.
+    # Accept only the observed ACCEPT continuation, not arbitrary extra rules.
+    awk '
+        function finish() {
+            if (rule == "") return
+            n++
+            if (n == 1) {
+                if (rule != "-A PREROUTING -j VPN_DIVERT") bad=1
+            } else if (rule !~ / -j ACCEPT$/) bad=1
+            rule=""
+        }
+        /^-P PREROUTING ACCEPT$/ {
+            if (policy++ || n || rule != "") bad=1
+            next
+        }
+        /^-A PREROUTING / { finish(); rule=$0; next }
+        /^[[:space:]]+-j ACCEPT[[:space:]]*$/ {
+            if (rule !~ /^-A PREROUTING -m DOMAIN / ||
+                rule ~ / -[jg] / || rule ~ / --(jump|goto) /) bad=1
+            else rule=rule " -j ACCEPT"
+            next
+        }
+        { bad=1 }
+        END { finish(); exit(bad || policy != 1 || n < 1) }
+    '
+}
 vendor_ok() {
-    rules=$(ipt -S VPN_DIVERT) || return 1
+    rules=$(ipt -S VPN_DIVERT) || { preflight_error 'Cannot read VPN_DIVERT'; return 1; }
     actual=$(printf '%s\n' "$rules" | grep '^-A ' || true)
     expected='-A VPN_DIVERT -m set ! --match-set vpn_urldomain dst -j MARK --set-xmark 0x3000/0x3000'
     [ "$actual" = "$expected" ] || [ "$actual" = "$expected
--A VPN_DIVERT -j $CHAIN" ] || return 1
-    pre=$(ipt -S PREROUTING | grep '^-A ') || return 1
-    [ "$(printf '%s\n' "$pre" | head -n 1)" = '-A PREROUTING -j VPN_DIVERT' ] || return 1
-    # The observed later DOMAIN rule terminates without rewriting marks.
-    if printf '%s\n' "$pre" | tail -n +2 | grep -qv ' -j ACCEPT$'; then return 1; fi
-    ipset list vpn_urldomain >/dev/null || return 1
-    ip -4 rule show | grep -Eq 'fwmark 0x3000/0x1000 lookup 101|fwmark 0x1000/0x1000 lookup 101' || return 1
-    ip -4 route get 34.0.94.249 mark 0 | grep -Eq '(^| )dev wg0( |$)' || return 1
-    ip -4 route get 34.0.94.249 mark 0x3000 | grep -Eq '(^| )dev wan1_4096( |$)' || return 1
+-A VPN_DIVERT -j $CHAIN" ] || { preflight_error 'Unexpected VPN_DIVERT rules'; return 1; }
+    pre=$(ipt -S PREROUTING) || { preflight_error 'Cannot read PREROUTING'; return 1; }
+    printf '%s\n' "$pre" | prerouting_ok || { preflight_error 'Unexpected PREROUTING rules or order'; return 1; }
+    ipset list vpn_urldomain >/dev/null || { preflight_error 'Missing vpn_urldomain'; return 1; }
+    ip -4 rule show | grep -Eq 'fwmark 0x3000/0x1000 lookup 101|fwmark 0x1000/0x1000 lookup 101' ||
+        { preflight_error 'Expected WAN policy rule missing'; return 1; }
+    ip -4 route get 34.0.94.249 mark 0 | grep -Eq '(^| )dev wg0( |$)' ||
+        { preflight_error 'Unmarked route does not use wg0'; return 1; }
+    ip -4 route get 34.0.94.249 mark 0x3000 | grep -Eq '(^| )dev wan1_4096( |$)' ||
+        { preflight_error 'Marked route does not use wan1_4096'; return 1; }
     # A second backend may overwrite marks after this one. Do not guess.
     case "$(iptables -V)" in
         *nf_tables*)
-            command -v iptables-legacy-save >/dev/null 2>&1 || {
-                echo 'Cannot inspect legacy mangle backend.' >&2
+            command -v iptables-legacy-save >/dev/null 2>&1 ||
+                { preflight_error 'Cannot inspect legacy mangle backend'; return 1; }
+            legacy=$(iptables-legacy-save -t mangle) ||
+                { preflight_error 'Cannot read legacy mangle backend'; return 1; }
+            if printf '%s\n' "$legacy" | grep -q '^-A PREROUTING '; then
+                preflight_error 'Legacy mangle PREROUTING also has rules; inspect iptables-legacy-save -t mangle'
                 return 1
-            }
-            if command -v iptables-legacy-save >/dev/null 2>&1; then
-                legacy=$(iptables-legacy-save -t mangle) || return 1
-                if printf '%s\n' "$legacy" | grep -q '^-A PREROUTING '; then
-                    printf 'Legacy mangle PREROUTING also has rules; inspect iptables-legacy-save -t mangle.\n' >&2
-                    return 1
-                fi
             fi ;;
     esac
 }
