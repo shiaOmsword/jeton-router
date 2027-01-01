@@ -9,3 +9,6 @@
 *.tar.gz
 *.zip
 *.patched
+
+__pycache__/
+vpn-domains.txt
