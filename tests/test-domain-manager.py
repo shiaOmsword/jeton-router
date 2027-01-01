@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 spec = importlib.util.spec_from_file_location("jeton", ROOT / "jeton.py")
 jeton = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(jeton)
@@ -94,12 +95,22 @@ class ClientTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 jeton.normalize_domain(value)
         self.assertEqual(jeton.normalize_domain("*.a.com", True), "*.a.com")
+        self.assertEqual(jeton.normalize_domain(".test", True), ".test")
+        self.assertEqual(jeton.normalize_domain(".EXAMPLE.NET", True), ".example.net")
+        for value in (".", "..test", ".foo/bar", ".123", ".foo:443", "*.", "*..test"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                jeton.normalize_domain(value, True)
+        with self.assertRaises(ValueError):
+            jeton.normalize_domain(".net")
 
     def test_matching(self):
-        entries = {"example.com": {"other"}, "x.com": {"social"}, "*.other.com": {"tools"}}
+        entries = {"example.com": {"other"}, "x.com": {"social"}, "*.other.com": {"tools"}, ".test":{"other"}, ".net":{"other"}}
         self.assertEqual(jeton.matching_domains(entries, "www.example.com"), ([], ["example.com"]))
         self.assertEqual(jeton.matching_domains(entries, "notexample.com"), ([], []))
         self.assertEqual(jeton.matching_domains(entries, "a.other.com"), ([], ["*.other.com"]))
+        self.assertEqual(jeton.matching_domains(entries, "abc.test"), ([], [".test"]))
+        self.assertEqual(jeton.matching_domains(entries, ".net"), ([".net"], []))
+        self.assertEqual(jeton.matching_domains(entries, "abc.notnet"), ([], []))
 
     def test_export_and_parse(self):
         result = jeton.parse_response(["enabled\t1", "entry\tother\tA.com", "entry\ttools\ta.com", "entry\tsocial\tb.com"])
@@ -131,7 +142,7 @@ class RouterTests(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.config = self.root / "config"
-        self.original = {"enable": "1", "ip_enable": "1", "domains": {"game": [""], "other": ["old.example", "same.example"], "social": ["SAME.example", "social.example"], "tools": ["only.example"]}, "static": "192.0.2.0/24"}
+        self.original = {"enable": "1", "ip_enable": "1", "domains": {"game": [""], "other": ["old.example", "same.example", ".test", ".net"], "social": ["SAME.example", "social.example"], "tools": ["only.example"]}, "static": "192.0.2.0/24"}
         self.config.write_text(json.dumps(self.original))
         code = MOCK.replace("__PYTHON__", sys.executable)
         for name in ("uci", "vendor", "nslookup", "ip", "ipset", "pidof", "iptables"):
@@ -187,7 +198,7 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(state["result"], "added")
         self.assertEqual(state["ips"], [("192.0.2.1", "yes")])
         data = self.current()
-        self.assertEqual(data["domains"]["other"], ["old.example", "same.example", "new.example"])
+        self.assertEqual(data["domains"]["other"], ["old.example", "same.example", ".test", ".net", "new.example"])
         self.assertEqual(data["static"], self.original["static"])
         self.assertEqual(data["ip_enable"], "1")
         self.assertEqual(self.call("add", "new.example", "tools")["result"], "already-listed")
@@ -196,11 +207,32 @@ class RouterTests(unittest.TestCase):
     def test_remove_all_exact_and_preserve_placeholder(self):
         self.assertEqual(self.call("remove", "same.example")["result"], "removed")
         self.assertEqual(self.current()["domains"]["social"], ["social.example"])
-        self.assertEqual(self.current()["domains"]["other"], ["old.example"])
+        self.assertEqual(self.current()["domains"]["other"], ["old.example", ".test", ".net"])
         self.call("remove", "only.example")
         self.assertEqual(self.current()["domains"]["tools"], [""])
         self.assertEqual(self.call("remove", "absent.example")["result"], "not-listed")
         self.assertEqual(self.applications(), 2)
+
+    def test_suffix_rules_roundtrip(self):
+        state = self.call("list")
+        self.assertIn(".test", state["entries"])
+        self.assertIn(".net", state["entries"])
+        self.assertEqual(self.call("check", ".net")["dns"], None)
+        self.call("add", "new.example")
+        self.assertIn(".net", self.current()["domains"]["other"])
+        self.call("add", ".net", success=False)
+        self.call("remove", ".net")
+        self.assertNotIn(".net", self.current()["domains"]["other"])
+        self.assertIn(".test", self.current()["domains"]["other"])
+
+    def test_diagnostics_for_invalid_existing_selector(self):
+        data = self.current()
+        data["domains"]["other"].append("bad#selector")
+        self.config.write_text(json.dumps(data))
+        run = self.call("list", success=False)
+        self.assertIn("UCI export line", run.stderr)
+        self.assertIn("category other", run.stderr)
+        self.assertEqual(self.current(), data)
 
     def test_pending_disabled_and_malformed(self):
         (self.root/"staged").write_text(self.config.read_text())

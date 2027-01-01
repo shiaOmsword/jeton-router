@@ -22,15 +22,16 @@ if [ "$action" != list ]; then
     printf '%s\n' "$domain" | awk '
         NR != 1 { bad=1 }
         NR == 1 {
-            d=$0; sub(/^\*\./,"",d)
+            d=$0; selector=(d ~ /^(\*\.|\.)/)
+            sub(/^(\*\.|\.)/,"",d)
             n=split(d,a,".")
-            if (length(d)>253 || n<2 || a[n] ~ /^[0-9]+$/) bad=1
+            if (length(d)>253 || (n<1 || (!selector && n<2)) || a[n] ~ /^[0-9]+$/) bad=1
             for (i=1;i<=n;i++)
                 if (length(a[i])>63 || a[i] !~ /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/) bad=1
         }
         END { exit bad ? 1 : 0 }
     ' || die "Invalid domain."
-    case "$domain" in \*.*) [ "$action" = remove ] || die "Wildcard is only supported for removal." ;; esac
+    case "$domain" in \*.*|.*) [ "$action" != add ] || die "Suffix/wildcard selectors are not supported for addition." ;; esac
 fi
 
 work=$(mktemp -d /tmp/jeton-domain.XXXXXX)
@@ -66,6 +67,10 @@ read_entries() {
     uci -q export "$CONFIG" > "$work/export" || return 1
     awk '
         BEGIN { q=sprintf("%c",39) }
+        function invalid(reason) {
+            bad=1
+            printf "UCI export line %d, category %s: %s\n", NR, k, reason > "/dev/stderr"
+        }
         $1=="config" {
             type=$2; gsub(q,"",type)
             if (type=="url_whitelist") sections++
@@ -74,27 +79,31 @@ read_entries() {
         type=="url_whitelist" && ($1=="list" || $1=="option") {
             k=$2; gsub(q,"",k)
             if (k !~ /^(game|video_music|social|communication|tools|other)$/) next
-            if ($1!="list") { bad=1; next }
+            if ($1!="list") { invalid("expected list field, got option"); next }
             v=$0
             sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/,"",v)
             sub(/[[:space:]]+$/,"",v)
-            if (substr(v,1,1)!=q || substr(v,length(v),1)!=q) { bad=1; next }
+            if (substr(v,1,1)!=q || substr(v,length(v),1)!=q) { invalid("expected quoted value"); next }
             v=substr(v,2,length(v)-2)
             if (v=="" || v ~ /^#/ || v ~ /^\/\//) next
-            if (v !~ /^(\*\.)?[A-Za-z0-9.-]+\.?$/) { bad=1; next }
-            d=tolower(v); sub(/^\*\./,"",d); sub(/\.$/,"",d)
+            if (v !~ /^(\*\.|\.)?[A-Za-z0-9.-]+\.?$/) { invalid("unsupported selector characters"); next }
+            d=tolower(v); selector=(d ~ /^(\*\.|\.)/)
+            sub(/^(\*\.|\.)/,"",d); sub(/\.$/,"",d)
             n=split(d,a,".")
-            if (length(d)>253 || n<2 || a[n]~/^[0-9]+$/) { bad=1; next }
+            if (length(d)>253 || (n<1 || (!selector && n<2)) || a[n]~/^[0-9]+$/) { invalid("invalid DNS selector"); next }
             for (i=1;i<=n;i++)
-                if (length(a[i])>63 || a[i]!~/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/) bad=1
+                if (length(a[i])>63 || a[i]!~/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/) { invalid("invalid DNS label"); break }
             print k "\t" v
         }
-        END { if (sections!=1 || bad) exit 1 }
+        END {
+            if (sections!=1) printf "Expected exactly one url_whitelist section, found %d\n", sections > "/dev/stderr"
+            if (sections!=1 || bad) exit 1
+        }
     ' "$work/export" > "$work/entries" || return 1
 }
 read_state() {
-    enabled=$(uci -q get "$FLAG") || return 1
-    case "$enabled" in 0|1) ;; *) return 1 ;; esac
+    enabled=$(uci -q get "$FLAG") || { echo "Missing whitelist enable flag." >&2; return 1; }
+    case "$enabled" in 0|1) ;; *) echo "Unsupported whitelist enable flag." >&2; return 1 ;; esac
     read_entries
 }
 emit_state() {
@@ -151,7 +160,7 @@ rollback() {
 
 probe() {
     # Querying the router DNS also gives dnsmasq a chance to populate ipset.
-    case "$domain" in \*.*) return 0 ;; esac
+    case "$domain" in \*.*|.*) return 0 ;; esac
     if command -v nslookup >/dev/null 2>&1 &&
         nslookup "$domain" 127.0.0.1 > "$work/dns" 2>/dev/null; then
         awk '

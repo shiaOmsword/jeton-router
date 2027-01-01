@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Jeton SmartVPN CLI. Python 3.8+ and OpenSSH, no third-party packages."""
+"""Jeton SmartVPN CLI. Python 3.8+; optional Windows password authentication."""
 import argparse
 import ipaddress
 import os
@@ -11,32 +11,37 @@ import sys
 import tempfile
 from urllib.parse import urlsplit
 
+import jeton_auth
+
 ROOT = Path(__file__).resolve().parent
 CATEGORIES = ("game", "video_music", "social", "communication", "tools", "other")
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 MARKER = "JETON_DOMAIN_OK"
 
 
-def normalize_domain(value, allow_wildcard=False):
+def normalize_domain(value, allow_selector=False):
     value = value.strip()
     if any(ord(c) < 33 or ord(c) == 127 for c in value):
         raise ValueError("Whitespace/control characters in domain or URL.")
-    wildcard = value.startswith("*.")
-    if wildcard:
-        if not allow_wildcard:
-            raise ValueError("Use a hostname without '*.' to add a domain.")
-        value = value[2:]
+    prefix = "*." if value.startswith("*.") else "." if value.startswith(".") else ""
+    if prefix and not allow_selector:
+        raise ValueError("Use a full hostname to add a domain (no suffix or wildcard).")
     try:
-        url = urlsplit(value if "://" in value else "//" + value)
-        if url.scheme not in ("", "http", "https") or url.username or url.password:
-            raise ValueError("Expected a hostname or HTTP(S) URL.")
-        host = url.hostname
-        _ = url.port
-        if not host:
-            raise ValueError("Missing hostname.")
+        if prefix:
+            # Suffix/wildcard rules exported by the router are literal selectors,
+            # not URLs, and may refer to a single DNS label (e.g. .test).
+            host = value[len(prefix):]
+        else:
+            url = urlsplit(value if "://" in value else "//" + value)
+            if url.scheme not in ("", "http", "https") or url.username or url.password:
+                raise ValueError("Expected a hostname or HTTP(S) URL.")
+            host = url.hostname
+            _ = url.port
+            if not host:
+                raise ValueError("Missing hostname.")
         host = host[:-1] if host.endswith(".") else host
         host = host.encode("idna").decode("ascii").lower()
-        if len(host) > 253 or "." not in host or not all(LABEL.fullmatch(s) for s in host.split(".")):
+        if len(host) > 253 or (not prefix and "." not in host) or not all(LABEL.fullmatch(s) for s in host.split(".")):
             raise ValueError("Invalid domain name.")
         if host.rsplit(".", 1)[-1].isdigit():
             raise ValueError("Expected a domain, not an IP address.")
@@ -46,9 +51,9 @@ def normalize_domain(value, allow_wildcard=False):
             pass
         else:
             raise ValueError("Expected a domain, not an IP address.")
-        return ("*." if wildcard else "") + host
+        return prefix + host
     except (UnicodeError, ValueError) as exc:
-        raise ValueError("Invalid domain or URL: " + value) from exc
+        raise ValueError("Invalid domain or selector: " + value) from exc
 
 
 def connection_value(value):
@@ -69,11 +74,15 @@ def router_call(args, action, domain="", category="other"):
     # OpenSSH uses the controlling terminal for its password prompt.
     payload = (ROOT / "scripts" / "domain-manager.sh").read_bytes().replace(b"\r\n", b"\n")
     remote = "sh -s -- " + " ".join(shlex.quote(v) for v in (action, domain or "-", category))
-    result = subprocess.run(
-        ["ssh", "-T", "-o", "ConnectTimeout=10", "-p", str(args.port),
-         args.user + "@" + args.router, remote],
-        input=payload, stdout=subprocess.PIPE, check=False,
-    )
+    password = jeton_auth.saved_password(args)
+    if password is None:
+        result = subprocess.run(
+            ["ssh", "-T", "-o", "ConnectTimeout=10", "-p", str(args.port),
+             args.user + "@" + args.router, remote],
+            input=payload, stdout=subprocess.PIPE, check=False,
+        )
+    else:
+        result = jeton_auth.password_ssh(args, password, remote, payload)
     lines = result.stdout.decode("utf-8", errors="strict").splitlines()
     if result.returncode or not lines or lines[-1] != MARKER:
         # Never mistake a disconnected SSH session for a successful mutation/export.
@@ -89,7 +98,7 @@ def parse_response(lines):
         fields = line.split("\t")
         kind = fields[0]
         if kind == "entry" and len(fields) == 3 and fields[1] in CATEGORIES:
-            domain = normalize_domain(fields[2], allow_wildcard=True)
+            domain = normalize_domain(fields[2], allow_selector=True)
             state["entries"].setdefault(domain, set()).add(fields[1])
         elif kind == "enabled" and len(fields) == 2 and fields[1] in ("0", "1"):
             state["enabled"] = fields[1] == "1"
@@ -108,9 +117,11 @@ def parse_response(lines):
 
 def matching_domains(entries, domain):
     exact = [domain] if domain in entries else []
+    if domain.startswith((".", "*.")):
+        return exact, []
     parents = sorted(key for key in entries
                      if key != domain and (domain.endswith("." + key.lstrip("*.")) or
-                                           (key.startswith("*.") and domain == key[2:])))
+                                           (key.startswith((".", "*.")) and domain == key.lstrip("*."))))
     return exact, parents
 
 
@@ -148,7 +159,13 @@ def parser():
     top.add_argument("--router", type=connection_value, default=os.getenv("JETON_ROUTER", "192.168.131.1"))
     top.add_argument("--user", type=connection_value, default=os.getenv("JETON_SSH_USER", "admin"))
     top.add_argument("--port", type=port_number, default=os.getenv("JETON_SSH_PORT", "22"))
+    top.add_argument("--interactive", action="store_true", help="Use OpenSSH and ignore saved password")
     commands = top.add_subparsers(dest="command", required=True)
+    auth = commands.add_parser("auth", help="Manage saved Windows SSH credentials")
+    auth_actions = auth.add_subparsers(dest="action", required=True)
+    auth_actions.add_parser("set-password", help="Prompt, verify and save in Windows Credential Manager")
+    auth_actions.add_parser("clear-password", help="Delete saved password")
+    auth_actions.add_parser("status", help="Show authentication mode (never the password)")
     domains = commands.add_parser("domain", help="Manage the SmartVPN domain whitelist")
     actions = domains.add_subparsers(dest="action", required=True)
     actions.add_parser("list", help="Print all unique domains")
@@ -170,6 +187,9 @@ def main():
     args = parser().parse_args()
     action = args.action
     try:
+        if args.command == "auth":
+            jeton_auth.auth_action(args)
+            return 0
         if action in ("list", "search", "export"):
             state = router_call(args, "list")
             domains = sorted(state["entries"])
@@ -182,7 +202,7 @@ def main():
                 for domain in domains:
                     print(domain)
             return 0
-        domain = normalize_domain(args.domain, allow_wildcard=action == "remove")
+        domain = normalize_domain(args.domain, allow_selector=action in ("check", "remove"))
         state = router_call(args, action, domain, getattr(args, "category", "other"))
         if action == "check":
             show_check(state, domain)
@@ -195,6 +215,9 @@ def main():
             if state["result"] in ("added", "removed"):
                 print("Refresh the page; cached DNS or existing connections may need a fresh lookup.")
         return 0
+    except KeyboardInterrupt:
+        print("Cancelled.", file=sys.stderr)
+        return 130
     except (OSError, ValueError, RuntimeError) as exc:
         print("Error: " + str(exc), file=sys.stderr)
         return 1
