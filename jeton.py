@@ -145,6 +145,13 @@ def voice_cidrs(path):
 
 def service_action(args):
     payload = (ROOT / "scripts" / "service-discord.sh").read_bytes().replace(b"\r\n", b"\n")
+    if args.action == "persist":
+        # Transfer the exact tested adapter without an additional SCP connection.
+        delimiter = b"JETON_ADAPTER_SOURCE_EOF"
+        if delimiter in payload.splitlines():
+            raise RuntimeError("Unexpected adapter heredoc delimiter.")
+        payload = (b"JETON_ADAPTER=$(cat <<'JETON_ADAPTER_SOURCE_EOF'\n" +
+                   payload + b"\nJETON_ADAPTER_SOURCE_EOF\n)\n" + payload)
     if args.action in ("enable", "update"):
         rules = voice_cidrs(args.file)
         payload = ("VOICE_CIDRS=" + shlex.quote(" ".join(rules)) + "\n").encode("ascii") + payload
@@ -303,7 +310,7 @@ def parser():
         cmd.add_argument("address")
     services = commands.add_parser("service", help="Manage experimental service-specific routing")
     service_actions = services.add_subparsers(dest="action", required=True)
-    for action in ("enable", "disable", "status", "update"):
+    for action in ("enable", "disable", "status", "update", "persist", "unpersist"):
         cmd = service_actions.add_parser(action)
         cmd.add_argument("service", choices=("discord",))
         if action in ("enable", "update"):

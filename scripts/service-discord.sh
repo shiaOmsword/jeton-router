@@ -1,11 +1,15 @@
 #!/bin/sh
-# Runtime-only IPv4 extension for the observed Jeton SmartVPN layout.
+# IPv4 extension for the observed Jeton SmartVPN layout.
 set -eu
 CHAIN=JETON_DISCORD
 SET=jeton_discord_voice
 STAGE=jeton_discord_$$
 LOCK=/tmp/jeton-domains.lock
 CF=104.16.0.0/12
+PERSIST_DIR=/etc/jeton-discord
+INIT=/etc/init.d/jeton-discord
+RC_COMMON=/etc/rc.common
+OWNER=jeton-discord-v1
 die() { printf '%s\n' "$*" >&2; exit 1; }
 ipt() { iptables -w -t mangle "$@"; }
 hook() { ipt "$1" VPN_DIVERT -j "$CHAIN"; }
@@ -79,10 +83,136 @@ vendor_ok() {
             fi ;;
     esac
 }
+members() {
+    saved=$(ipset save "$SET") || return 1
+    # Only the plain CIDRs owned by this profile are supported.
+    entries=$(printf '%s\n' "$saved" | awk -v name="$SET" '
+        $1=="create" && $2==name && $3=="hash:net" { created++; next }
+        $1=="add" && $2==name && NF==3 && $3 ~ /^[0-9.]+(\/[0-9]+)?$/ {
+            ip=$3
+            if (ip !~ /\//) ip=ip "/32"
+            if (ip ~ /\/0$/) bad=1
+            print ip; next
+        }
+        { bad=1 }
+        END { exit(bad || created!=1) }
+    ') || return 1
+    printf '%s\n' "$entries" | sort -u
+}
+owned_dir() {
+    [ -d "$PERSIST_DIR" ] && [ ! -L "$PERSIST_DIR" ] &&
+        [ -f "$PERSIST_DIR/owner" ] && [ "$(cat "$PERSIST_DIR/owner")" = "$OWNER" ]
+}
+owned_init() {
+    [ -f "$INIT" ] && [ ! -L "$INIT" ] && grep -qx '# jeton-discord-v1' "$INIT"
+}
+persistence_exists() { [ -e "$PERSIST_DIR" ] || [ -L "$PERSIST_DIR" ] || [ -e "$INIT" ] || [ -L "$INIT" ]; }
+persistence_status() {
+    if ! persistence_exists; then
+        echo 'Persistence: off'
+    elif owned_dir && owned_init && "$INIT" enabled >/dev/null 2>&1; then
+        echo 'Persistence: configured (boot enabled)'
+    else
+        echo 'Persistence: incomplete or disabled; inspect before retrying'
+    fi
+}
+remove_persistence() {
+    if ! persistence_exists; then return 0; fi
+    owned_dir && owned_init || die 'Unrecognized persistence files; nothing removed.'
+    # Validate ownership before deleting anything, including unexpected local files.
+    for file in "$PERSIST_DIR"/* "$PERSIST_DIR"/.[!.]* "$PERSIST_DIR"/..?*; do
+        [ -e "$file" ] || [ -L "$file" ] || continue
+        case "$file" in
+            "$PERSIST_DIR/owner"|"$PERSIST_DIR/cidrs"|"$PERSIST_DIR/adapter.sh"|"$PERSIST_DIR/guard.sh") ;;
+            *) die 'Persistence directory has unexpected files; inspect manually.' ;;
+        esac
+    done
+    "$INIT" stop || die 'Could not stop Discord recovery; runtime unchanged.'
+    "$INIT" disable || die 'Could not disable Discord recovery; runtime unchanged.'
+    rm -f "$PERSIST_DIR/cidrs" "$PERSIST_DIR/adapter.sh" "$PERSIST_DIR/guard.sh" "$PERSIST_DIR/owner"
+    rmdir "$PERSIST_DIR" || die 'Persistence directory has unexpected files; inspect manually.'
+    rm -f "$INIT"
+}
+save_persistent_members() {
+    if ! persistence_exists; then return 0; fi
+    owned_dir && owned_init || die 'Unrecognized persistence files; update aborted.'
+    cidrs_tmp=$(mktemp "$PERSIST_DIR/.cidrs.XXXXXX")
+    printf '%s\n' $VOICE_CIDRS | sort -u > "$cidrs_tmp"
+    mv -f "$cidrs_tmp" "$PERSIST_DIR/cidrs"
+    cidrs_tmp=
+}
+install_persistence() {
+    vendor_ok && exists_set && chain_ok && hook -C ||
+        die 'Enable and test the runtime Discord profile first.'
+    current=$(members) || die 'Cannot read live Discord CIDRs.'
+    [ -n "$current" ] || die 'Live Discord set is empty.'
+    [ -f "$RC_COMMON" ] || die 'OpenWrt rc.common is unavailable.'
+    [ -n "${JETON_ADAPTER:-}" ] || die 'Missing runtime adapter payload.'
+    if persistence_exists; then
+        owned_dir && owned_init || die 'Unrecognized persistence files; nothing changed.'
+        "$INIT" enabled >/dev/null 2>&1 ||
+            die 'Recovery exists but is not enabled; use unpersist then persist.'
+        echo 'Persistence already enabled; use unpersist then persist to replace the recovery script.'
+        return 0
+    fi
+    # Stage all files on the same filesystem; no vendor config is edited.
+    umask 077
+    persist_tmp=$(mktemp -d "${PERSIST_DIR}.XXXXXX")
+    init_tmp=$(mktemp "${INIT}.XXXXXX")
+    printf '%s\n' "$OWNER" > "$persist_tmp/owner"
+    printf '%s\n' "$current" > "$persist_tmp/cidrs"
+    printf '%s\n' "$JETON_ADAPTER" > "$persist_tmp/adapter.sh"
+    sh -n "$persist_tmp/adapter.sh"
+    cat > "$persist_tmp/guard.sh" <<'GUARD'
+#!/bin/sh
+DIR=/etc/jeton-discord
+last=
+while [ -f "$DIR/owner" ]; do
+    if sh "$DIR/adapter.sh" ensure >/dev/null 2>&1; then
+        state=ready
+    else
+        state=waiting
+    fi
+    if [ "$state" != "$last" ]; then
+        logger -t jeton-discord "Recovery: $state" || true
+        last=$state
+    fi
+    sleep 30
+done
+GUARD
+    cat > "$init_tmp" <<'INIT_SCRIPT'
+#!/bin/sh /etc/rc.common
+# jeton-discord-v1
+START=99
+STOP=10
+USE_PROCD=1
+
+start_service() {
+    procd_open_instance
+    procd_set_param command /bin/sh /etc/jeton-discord/guard.sh
+    procd_set_param respawn 3600 5 0
+    procd_close_instance
+}
+INIT_SCRIPT
+    chmod 0755 "$init_tmp"
+    sh -n "$persist_tmp/guard.sh"
+    sh -n "$init_tmp"
+    mv "$persist_tmp" "$PERSIST_DIR"
+    persist_tmp=
+    persist_created=1
+    mv "$init_tmp" "$INIT"
+    init_tmp=
+    init_created=1
+    "$INIT" enable
+    "$INIT" start
+    "$INIT" enabled >/dev/null 2>&1 || die 'Could not verify boot enablement.'
+    echo 'Persistence: configured (boot enabled); recovery checks every 30 seconds.'
+}
 status() {
+    persistence_status
     if hook -C >/dev/null 2>&1; then
         if exists_chain && chain_ok && exists_set && vendor_ok; then
-            echo 'Discord voice: active (runtime only)'
+            echo 'Discord voice: active'
         else
             echo 'Discord voice: degraded; inspect before retrying.'
             return 1
@@ -98,17 +228,34 @@ status() {
 [ "$#" = 1 ] || die 'Expected one service action.'
 for tool in iptables ipset ip; do command -v "$tool" >/dev/null || die "Missing $tool."; done
 ipt -S PREROUTING >/dev/null || die 'Cannot read the mangle table.'
-case "$1" in status) status; echo JETON_SERVICE_OK; exit 0 ;; enable|update|disable) ;; *) die 'Unknown action.' ;; esac
+case "$1" in status) status; echo JETON_SERVICE_OK; exit 0 ;; enable|update|disable|persist|unpersist|ensure) ;; *) die 'Unknown action.' ;; esac
 mkdir "$LOCK" || die 'Another Jeton CLI mutation is in progress.'
 new_chain=0
 new_set=0
 new_hook=0
 swapped=0
 staged=0
+persist_tmp=
+init_tmp=
+cidrs_tmp=
+persist_created=0
+init_created=0
 cleanup() {
     rc=$?
     trap - EXIT HUP INT TERM
     if [ "$rc" != 0 ]; then
+        if [ "$init_created" = 1 ]; then
+            if "$INIT" stop >/dev/null 2>&1 && "$INIT" disable >/dev/null 2>&1; then
+                rm -f "$INIT"
+            else
+                echo 'Could not fully roll back recovery service; inspect its persistence state.' >&2
+                persist_created=0
+            fi
+        fi
+        if [ "$persist_created" = 1 ]; then
+            rm -f "$PERSIST_DIR/cidrs" "$PERSIST_DIR/adapter.sh" "$PERSIST_DIR/guard.sh" "$PERSIST_DIR/owner"
+            rmdir "$PERSIST_DIR" || true
+        fi
         [ "$new_hook" = 0 ] || hook -D || echo 'Could not remove new hook; inspect service status.' >&2
         if [ "$new_chain" = 1 ]; then
             ipt -F "$CHAIN" && ipt -X "$CHAIN" || echo 'Could not remove new chain.' >&2
@@ -121,13 +268,28 @@ cleanup() {
         fi
         [ "$new_set" = 0 ] || ipset destroy "$SET" || echo 'Could not remove new set.' >&2
     fi
+    [ -z "$persist_tmp" ] || rm -rf "$persist_tmp"
+    [ -z "$init_tmp" ] || rm -f "$init_tmp"
+    [ -z "$cidrs_tmp" ] || rm -f "$cidrs_tmp"
     [ "$staged" = 0 ] || ipset destroy "$STAGE" || echo "Could not remove staging set $STAGE." >&2
     rmdir "$LOCK" || true
     exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+if [ "$1" = persist ]; then
+    install_persistence
+    echo JETON_SERVICE_OK
+    exit 0
+fi
+if [ "$1" = unpersist ]; then
+    remove_persistence
+    persistence_status
+    echo JETON_SERVICE_OK
+    exit 0
+fi
 if [ "$1" = disable ]; then
+    remove_persistence
     # Remove only our exact jump and verified chain; even if VPN is down.
     if exists_chain; then
         chain_ok || die "Unexpected contents of $CHAIN; nothing removed."
@@ -143,6 +305,21 @@ fi
 vendor_ok || die 'Unsupported or inactive SmartVPN routing; nothing changed.'
 if exists_chain; then chain_ok || die "Unexpected contents of $CHAIN; nothing changed."; fi
 # The CLI supplies validated IPv4 CIDRs; ipset validates them again.
+if [ "$1" = ensure ]; then
+    # Healthy recovery is read-only. Do not reset counters or rebuild ipsets.
+    owned_dir && owned_init || die 'Recovery is not installed.'
+    # Read again under the same lock as CLI updates: never restore a stale list.
+    VOICE_CIDRS=$(cat "$PERSIST_DIR/cidrs")
+    [ -n "$VOICE_CIDRS" ] || die 'Empty saved voice subnet list.'
+    if hook -C >/dev/null 2>&1 && exists_set && chain_ok; then
+        current=$(members) || die 'Cannot read live Discord CIDRs.'
+        desired=$(printf '%s\n' $VOICE_CIDRS | sort -u)
+        if [ "$current" = "$desired" ]; then
+            echo JETON_SERVICE_OK
+            exit 0
+        fi
+    fi
+fi
 [ -n "${VOICE_CIDRS:-}" ] || die 'Empty voice subnet list.'
 ipset create "$STAGE" hash:net family inet
 staged=1
@@ -167,4 +344,5 @@ if ! hook -C >/dev/null 2>&1; then
     new_hook=1
 fi
 status || die 'Service verification failed.'
+if [ "$1" != ensure ]; then save_persistent_members; fi
 echo JETON_SERVICE_OK

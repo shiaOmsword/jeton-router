@@ -43,6 +43,10 @@ if name == "ipset":
         if n not in sets: done(1)
         print("Name:",n)
         print("Number of entries:",len(sets[n]))
+    elif op == "save":
+        if n not in sets: done(1)
+        print("create",n,"hash:net family inet")
+        for rule in sets[n]: print("add",n,rule)
     elif op == "create":
         if n in sets: done(1)
         sets[n] = []
@@ -107,10 +111,35 @@ class ServiceTests(unittest.TestCase):
         self.script = (ROOT / "scripts/service-discord.sh").read_text().replace(
             "/tmp/jeton-domains.lock", str(self.root / "lock"))
 
+        # Procd is not available on the host. Model only init state transitions.
+        self.persist_dir = self.root / "persist"
+        self.init = self.root / "init"
+        self.rc = self.root / "rc.common"
+        self.rc.write_text("mock rc.common")
+        self.script = (self.script.replace("PERSIST_DIR=/etc/jeton-discord", "PERSIST_DIR=" + str(self.persist_dir))
+                       .replace("INIT=/etc/init.d/jeton-discord", "INIT=" + str(self.init))
+                       .replace("RC_COMMON=/etc/rc.common", "RC_COMMON=" + str(self.rc)))
+        # Replace invocations, not the generated init file or its ownership marker.
+        import re
+        self.script = re.sub(r'(?<![A-Za-z0-9_])"\$INIT" (enable(?:d)?|start|stop|disable)\b',
+                             r'mock_init "$INIT" \1', self.script)
+        self.script = """mock_init() {
+    shift
+    case "$1" in
+        enable) touch "$MOCK_STATE.enabled" ;;
+        enabled) test -f "$MOCK_STATE.enabled" ;;
+        start) test ! -f "$MOCK_STATE.failstart" && touch "$MOCK_STATE.running" ;;
+        stop) rm -f "$MOCK_STATE.running" ;;
+        disable) rm -f "$MOCK_STATE.enabled" ;;
+        *) return 1 ;;
+    esac
+}
+""" + self.script
+
     def run_service(self, action, cidrs="34.0.0.0/15 104.16.0.0/12", ok=True):
         # The real CLI places the validated CIDRs before the script over SSH.
         run = subprocess.run(["sh", "-s", "--", action], input=self.script, text=True,
-                             env=dict(self.env, VOICE_CIDRS=cidrs), capture_output=True)
+                             env=dict(self.env, VOICE_CIDRS=cidrs, JETON_ADAPTER=self.script), capture_output=True)
         self.assertEqual(run.returncode == 0, ok, run.stdout + run.stderr)
         self.assertEqual("JETON_SERVICE_OK" in run.stdout.splitlines(), ok, run.stdout)
         self.assertFalse((self.root / "lock").exists())
@@ -196,6 +225,59 @@ class ServiceTests(unittest.TestCase):
         self.run_service("enable")
         self.assertEqual(self.current()["chains"]["VPN_DIVERT"], [VENDOR, "-j JETON_DISCORD"])
 
+    def test_persistence_lifecycle(self):
+        self.run_service("enable")
+        before = self.current()
+        self.run_service("persist")
+        self.assertEqual(self.current(), before)
+        self.assertTrue(self.init.exists())
+        self.assertTrue(Path(str(self.state) + ".running").exists())
+        self.assertIn("boot enabled", self.run_service("status"))
+        self.assertEqual(self.persist_dir.joinpath("cidrs").read_text().splitlines(),
+                         ["104.16.0.0/12", "34.0.0.0/15"])
+        self.run_service("ensure", cidrs="")
+        self.assertEqual(self.current(), before)
+        self.run_service("persist")
+        self.run_service("update", "34.2.0.0/15")
+        self.assertEqual(self.persist_dir.joinpath("cidrs").read_text(), "34.2.0.0/15\n")
+        # Simulate both a vendor rebuild and reboot, including loss of ipset.
+        self.state.write_text(json.dumps(self.initial))
+        self.run_service("ensure", cidrs="104.16.0.0/12")
+        self.assertEqual(self.current()["sets"]["jeton_discord_voice"], ["34.2.0.0/15"])
+        before = self.current()
+        self.run_service("unpersist")
+        self.assertFalse(self.persist_dir.exists())
+        self.assertFalse(self.init.exists())
+        self.assertFalse(Path(str(self.state) + ".running").exists())
+        self.assertEqual(self.current(), before)
+        self.run_service("persist")
+        self.run_service("disable")
+        self.assertEqual(self.current(), self.initial)
+        self.assertFalse(self.persist_dir.exists())
+        self.assertFalse(self.init.exists())
+
+    def test_persistence_failed_start_rolls_back(self):
+        self.run_service("enable")
+        before = self.current()
+        Path(str(self.state) + ".failstart").touch()
+        self.run_service("persist", ok=False)
+        self.assertEqual(self.current(), before)
+        self.assertFalse(self.init.exists())
+        self.assertFalse(self.persist_dir.exists())
+        self.assertFalse(Path(str(self.state) + ".enabled").exists())
+
+    def test_persist_requires_live_profile_and_refuses_foreign_files(self):
+        self.run_service("persist", ok=False)
+        self.run_service("enable")
+        self.persist_dir.mkdir()
+        foreign = self.persist_dir / "foreign"
+        foreign.write_text("keep")
+        before = self.current()
+        self.run_service("persist", ok=False)
+        self.run_service("disable", ok=False)
+        self.assertEqual(foreign.read_text(), "keep")
+        self.assertEqual(self.current(), before)
+
     def test_cli_snapshot_and_payload(self):
         rules = jeton.voice_cidrs(ROOT / "services/discord-ipv4.txt")
         self.assertEqual(len(rules), 10)
@@ -208,6 +290,13 @@ class ServiceTests(unittest.TestCase):
             _, payload, command, marker = remote.call_args.args
             self.assertTrue(payload.startswith(b"VOICE_CIDRS="))
             self.assertEqual(command, "sh -s -- enable")
+            self.assertEqual(marker, "JETON_SERVICE_OK")
+        args = jeton.parser().parse_args(["service", "persist", "discord"])
+        with patch.object(jeton, "remote_script", return_value=["configured"]) as remote:
+            jeton.service_action(args)
+            _, payload, command, marker = remote.call_args.args
+            self.assertTrue(payload.startswith(b"JETON_ADAPTER=$(cat"))
+            self.assertEqual(command, "sh -s -- persist")
             self.assertEqual(marker, "JETON_SERVICE_OK")
         invalid = self.root / "invalid.txt"
         invalid.write_text("0.0.0.0/0\n")
