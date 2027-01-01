@@ -1,7 +1,7 @@
 # Native Windows PowerShell 5.1 / PowerShell 7. No WSL or router SFTP needed.
 [CmdletBinding()]
 param(
-    [ValidateSet('Install', 'Prepare', 'Rollback', 'FixDns', 'RollbackDns', 'Diagnose')]
+    [ValidateSet('Install', 'Prepare', 'Rollback', 'FixDns', 'RollbackDns', 'AutoWanStatus', 'FixAutoWan', 'RollbackAutoWan', 'Diagnose')]
     [string]$Action = 'Install',
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9.-]*$')]
     [string]$Router = '192.168.131.1',
@@ -116,6 +116,20 @@ if ($Action -eq 'FixDns' -or $Action -eq 'RollbackDns') {
     $option = if ($Action -eq 'FixDns') { '--apply' } else { '--rollback' }
     $body = @'
 sh ${prefix}-fix-dns.sh __OPTION__
+'@
+    Invoke-RouterPayload $files ($body.Replace('__OPTION__', $option))
+    return
+}
+
+if ($Action -in @('AutoWanStatus', 'FixAutoWan', 'RollbackAutoWan')) {
+    $files = @{ 'fix-auto-wan.sh' = (Join-Path $PSScriptRoot 'fix-auto-wan.sh') }
+    $option = switch ($Action) {
+        'AutoWanStatus' { '--status' }
+        'FixAutoWan' { '--apply' }
+        'RollbackAutoWan' { '--rollback' }
+    }
+    $body = @'
+sh ${prefix}-fix-auto-wan.sh __OPTION__
 '@
     Invoke-RouterPayload $files ($body.Replace('__OPTION__', $option))
     return

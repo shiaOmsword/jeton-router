@@ -7,6 +7,10 @@ wg show wg0
 ifstatus wg0
 echo '=== WAN ==='
 ifstatus wan_1
+echo '=== AUTO WAN ==='
+uci -q show auto_wan
+uci -q get wan_backup.wan_backup.enable
+pidof auto_wan || echo 'auto_wan process: stopped'
 echo '=== ROUTES ==='
 ip -4 rule show
 for table in main 101 220; do
@@ -35,4 +39,4 @@ ipset list vpn_urldomain | head -15
 echo '=== MEMORY ==='
 free -m
 echo '=== RECENT LOG ==='
-logread | grep -E 'wg_endpoint_guard|wireguard_wan_recover|vpn_urldomain|netifd:.*(wan_1|wg0)|dnsmasq.*(error|warn)' | tail -100
+logread | grep -E 'wg_endpoint_guard|wireguard_wan_recover|vpn_urldomain|auto_wan|netifd:.*(wan_1|wg0)|dnsmasq.*(error|warn)' | tail -100

@@ -14,7 +14,7 @@ import uuid
 root = Path(__file__).resolve().parents[1]
 ps = (root / "scripts/install-watchdog.ps1").read_text()
 installer = (root / "scripts/install-watchdog.sh").read_text()
-wrapper, rollback_body, install_body, dns_body, diagnose_body = re.findall(
+wrapper, rollback_body, install_body, dns_body, auto_wan_body, diagnose_body = re.findall(
     r"@'\n(.*?)\n'@", ps, re.DOTALL
 )
 original_hash = re.search(r"\$originalHash = '([0-9a-f]+)'", ps)[1]
@@ -115,3 +115,8 @@ with tempfile.TemporaryDirectory() as temp:
     run(diagnose_body.replace("__DOMAIN_ARG__", "'example.com'"),
         {"diagnose.sh": b'#!/bin/sh\ntest "$1" = example.com\n'}, True)
     print("PASS: DNS and diagnostic SCP command templates")
+
+    for option in ("--status", "--apply", "--rollback"):
+        run(auto_wan_body.replace("__OPTION__", option),
+            {"fix-auto-wan.sh": f'#!/bin/sh\ntest "$1" = {option}\n'.encode()}, True)
+    print("PASS: Auto WAN SCP command templates")
